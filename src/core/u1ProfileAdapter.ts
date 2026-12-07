@@ -76,7 +76,6 @@ const FOREIGN_MACHINE_KEYS = new Set([
   'machine_tool_change_time',
   'machine_load_filament_time',
   'machine_unload_filament_time',
-  'auxiliary_fan',
   'air_filtration',
   'support_air_filtration',
   'support_chamber_temp_control',
@@ -180,23 +179,53 @@ const PER_EXTRUDER_ARRAY_KEYS = new Set([
   'fan_cooling_layer_time',
   'fan_max_speed',
   'fan_min_speed',
+  'filament_adaptive_volumetric_speed',
+  'filament_bridge_speed',
   'filament_colour',
+  'filament_cooling_before_tower',
   'filament_cost',
   'filament_density',
   'filament_deretraction_speed',
   'filament_diameter',
+  'filament_diameter_map',
+  'filament_enable_overhang_speed',
+  'filament_extruder_compatibility',
+  'filament_extruder_variant',
   'filament_flow_ratio',
+  'filament_flush_temp',
+  'filament_flush_temp_fast',
+  'filament_flush_volumetric_speed',
+  'filament_idle_travel_cooling_enabled',
   'filament_is_support',
   'filament_long_retractions_when_cut',
   'filament_max_volumetric_speed',
+  'filament_metal_stickiness',
   'filament_minimal_purge_on_wipe_tower',
+  'filament_overhang_1_4_speed',
+  'filament_overhang_2_4_speed',
+  'filament_overhang_3_4_speed',
+  'filament_overhang_4_4_speed',
+  'filament_overhang_totally_speed',
+  'filament_pre_cooling_temperature',
+  'filament_pre_cooling_temperature_nc',
+  'filament_pre_heating_enabled',
+  'filament_preheat_temperature_delta',
+  'filament_prime_tower_speed_factor_curve',
+  'filament_ramming_travel_time',
+  'filament_ramming_travel_time_nc',
+  'filament_ramming_volumetric_speed',
+  'filament_ramming_volumetric_speed_nc',
   'filament_retract_before_wipe',
+  'filament_retract_length_nc',
+  'filament_retract_length_toolchange',
   'filament_retract_restart_extra',
+  'filament_retract_restart_extra_toolchange',
   'filament_retract_when_changing_layer',
   'filament_retraction_distances_when_cut',
   'filament_retraction_length',
   'filament_retraction_minimum_travel',
   'filament_retraction_speed',
+  'filament_self_index',
   'filament_settings_id',
   'filament_shrink',
   'filament_soluble',
@@ -852,6 +881,10 @@ function sanitizeU1ProcessValue(key: string, valStr: string): string {
       if (!Number.isFinite(num) || num < 0) return '0';
       return String(Math.floor(num));
     }
+    case 'travel_speed': {
+      if (!Number.isFinite(num) || num <= 0) return '500';
+      return String(Math.min(500, num));
+    }
     default:
       return valStr;
   }
@@ -972,7 +1005,7 @@ export function adaptPrintSettingsForSnapmakerU1(
   for (const [key, value] of Object.entries(raw)) {
     if (FOREIGN_MACHINE_KEYS.has(key) || NON_PROCESS_DIFF_KEYS.has(key)) continue;
     if (PER_EXTRUDER_ARRAY_KEYS.has(key)) continue;
-    if (!isNativeU1Source && !U1_SCALAR_PROCESS_KEYS.has(key)) continue;
+    if (!U1_SCALAR_PROCESS_KEYS.has(key)) continue;
     const unwrapped = unwrapScalarProcessValue(value);
     if (unwrapped === null) continue;
     const sanitized = sanitizeU1ProcessValue(key, unwrapped);
@@ -1085,6 +1118,7 @@ export function adaptPrintSettingsForSnapmakerU1(
   adapted.printable_area = ['0.5x1', '270.5x1', '270.5x271', '0.5x271'];
   adapted.printable_height = '270.05';
   adapted.bed_exclude_area = ['0x0', '0x0', '0x0', '0x0'];
+  adapted.head_wrap_detect_zone = [];
 
   // Bed Type
   const rawBed = typeof raw.curr_bed_type === 'string' ? raw.curr_bed_type.trim() : '';
@@ -1193,6 +1227,63 @@ export function adaptPrintSettingsForSnapmakerU1(
   adapted.machine_min_travel_rate = ['0', '0', '0', '0'];
   adapted.start_end_points = ['30x-3', '54x245', '54x245', '54x245'];
 
+  // Snapmaker U1 speed, acceleration, jerk & wipe defaults (from native Snapmaker U1 0.20 Standard profile)
+  adapted.default_acceleration = '10000';
+  adapted.inner_wall_acceleration = '10000';
+  adapted.outer_wall_acceleration = adapted.outer_wall_acceleration ?? '5000';
+  adapted.top_surface_acceleration = adapted.top_surface_acceleration ?? '2000';
+  adapted.travel_acceleration = adapted.travel_acceleration ?? '10000';
+  adapted.initial_layer_acceleration = adapted.initial_layer_acceleration ?? '500';
+  adapted.sparse_infill_acceleration = adapted.sparse_infill_acceleration ?? '100%';
+  adapted.bridge_acceleration = '50%';
+  adapted.internal_solid_infill_acceleration = '100%';
+  adapted.travel_jerk = '12';
+  adapted.default_jerk = adapted.default_jerk ?? '0';
+  adapted.infill_jerk = adapted.infill_jerk ?? '9';
+  adapted.initial_layer_jerk = adapted.initial_layer_jerk ?? '9';
+  adapted.inner_wall_jerk = adapted.inner_wall_jerk ?? '9';
+  adapted.outer_wall_jerk = adapted.outer_wall_jerk ?? '9';
+  adapted.top_surface_jerk = adapted.top_surface_jerk ?? '9';
+  adapted.outer_wall_speed = adapted.outer_wall_speed ?? '200';
+  adapted.inner_wall_speed = adapted.inner_wall_speed ?? '300';
+  adapted.sparse_infill_speed = adapted.sparse_infill_speed ?? '270';
+  adapted.internal_solid_infill_speed = adapted.internal_solid_infill_speed ?? '250';
+  adapted.top_surface_speed = adapted.top_surface_speed ?? '200';
+  adapted.gap_infill_speed = adapted.gap_infill_speed ?? '250';
+  adapted.bridge_speed = adapted.bridge_speed ?? '50';
+  adapted.internal_bridge_speed = adapted.internal_bridge_speed ?? '150%';
+  adapted.internal_bridge_flow = adapted.internal_bridge_flow ?? '1';
+  adapted.initial_layer_speed = adapted.initial_layer_speed ?? '30';
+  adapted.initial_layer_infill_speed = adapted.initial_layer_infill_speed ?? '50';
+  adapted.initial_layer_travel_speed = adapted.initial_layer_travel_speed ?? '100%';
+  adapted.support_speed = adapted.support_speed ?? '150';
+  adapted.support_interface_speed = adapted.support_interface_speed ?? '80';
+  adapted.ironing_speed = adapted.ironing_speed ?? '30';
+  adapted.small_perimeter_speed = adapted.small_perimeter_speed ?? '50%';
+  adapted.scarf_joint_speed = adapted.scarf_joint_speed ?? '100%';
+  adapted.scarf_joint_flow_ratio = adapted.scarf_joint_flow_ratio ?? '1';
+  adapted.scarf_overhang_threshold = adapted.scarf_overhang_threshold ?? '40%';
+  adapted.skirt_speed = adapted.skirt_speed ?? '50';
+  adapted.travel_speed = adapted.travel_speed ?? '500';
+  adapted.travel_speed_z = adapted.travel_speed_z ?? '0';
+  adapted.wipe_speed = '50';
+  adapted.role_based_wipe_speed = '1';
+  adapted.min_resonance_avoidance_speed = adapted.min_resonance_avoidance_speed ?? '70';
+  adapted.max_resonance_avoidance_speed = adapted.max_resonance_avoidance_speed ?? '120';
+  adapted.enable_overhang_speed = adapted.enable_overhang_speed ?? '1';
+  adapted.overhang_1_4_speed = adapted.overhang_1_4_speed ?? '0';
+  adapted.overhang_2_4_speed = adapted.overhang_2_4_speed ?? '50';
+  adapted.overhang_3_4_speed = adapted.overhang_3_4_speed ?? '30';
+  adapted.overhang_4_4_speed = adapted.overhang_4_4_speed ?? '10';
+
+  // Snapmaker U1 fan & cooling slowdown settings
+  adapted.auxiliary_fan = '1';
+  adapted.fan_speedup_overhangs = '1';
+  adapted.fan_speedup_time = '0';
+  adapted.fan_kickstart = '0';
+  adapted.slow_down_layers = adapted.slow_down_layers ?? '0';
+  adapted.slowdown_for_curled_perimeters = adapted.slowdown_for_curled_perimeters ?? '0';
+
   // Snapmaker U1 Klipper G-code macros
   adapted.machine_start_gcode = U1_MACHINE_START_GCODE;
   adapted.machine_end_gcode = ' PRINT_END\nTIMELAPSE_STOP';
@@ -1255,6 +1346,38 @@ export function adaptPrintSettingsForSnapmakerU1(
   adapted.wipe = resizeArrayTo4(raw.wipe, '1');
   adapted.wipe_distance = resizeArrayTo4(raw.wipe_distance, '2');
   adapted.retract_when_changing_layer = resizeArrayTo4(raw.retract_when_changing_layer, '1');
+
+  // Native Snapmaker U1 per-extruder fan, cooling, speed & index arrays
+  adapted.fan_min_speed = ['100', '100', '100', '100'];
+  adapted.fan_max_speed = ['100', '100', '100', '100'];
+  adapted.fan_cooling_layer_time = ['100', '100', '100', '100'];
+  adapted.slow_down_layer_time = ['10', '10', '10', '10'];
+  adapted.slow_down_for_layer_cooling = ['1', '1', '1', '1'];
+  adapted.slow_down_min_speed = ['20', '20', '20', '20'];
+  adapted.dont_slow_down_outer_wall = ['0', '0', '0', '0'];
+  adapted.additional_cooling_fan_speed = ['100', '100', '100', '100'];
+  adapted.during_print_exhaust_fan_speed = ['100', '100', '100', '100'];
+  adapted.complete_print_exhaust_fan_speed = ['100', '100', '100', '100'];
+  adapted.overhang_fan_speed = ['100', '100', '100', '100'];
+  adapted.overhang_fan_threshold = ['50%', '50%', '50%', '50%'];
+  adapted.enable_overhang_bridge_fan = ['1', '1', '1', '1'];
+  adapted.close_fan_the_first_x_layers = ['1', '1', '1', '1'];
+  adapted.full_fan_speed_layer = ['0', '0', '0', '0'];
+  adapted.internal_bridge_fan_speed = ['-1', '-1', '-1', '-1'];
+  adapted.ironing_fan_speed = ['-1', '-1', '-1', '-1'];
+  adapted.support_material_interface_fan_speed = ['-1', '-1', '-1', '-1'];
+  adapted.reduce_fan_stop_start_freq = ['1', '1', '1', '1'];
+  adapted.retraction_speed = ['30', '30', '30', '30'];
+  adapted.deretraction_speed = ['30', '30', '30', '30'];
+  adapted.filament_max_volumetric_speed = ['21', '21', '21', '21'];
+  adapted.filament_bridge_speed = ['25', '25', '25', '25'];
+  adapted.filament_enable_overhang_speed = ['1', '1', '1', '1'];
+  adapted.filament_overhang_1_4_speed = ['0', '0', '0', '0'];
+  adapted.filament_overhang_2_4_speed = ['50', '50', '50', '50'];
+  adapted.filament_overhang_3_4_speed = ['30', '30', '30', '30'];
+  adapted.filament_overhang_4_4_speed = ['10', '10', '10', '10'];
+  adapted.filament_overhang_totally_speed = ['10', '10', '10', '10'];
+  adapted.filament_self_index = ['1', '2', '3', '4'];
 
   // 5. Preserve object-level overrides (e.g. per-object Fuzzy Skin on sculpted models)
   const cleanObjectOverrides: Record<string, string> = {};

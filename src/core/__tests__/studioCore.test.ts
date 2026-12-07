@@ -1797,6 +1797,20 @@ describe('Manifold WASM Booleans & Extruded Text', () => {
         raft_first_layer_expansion: '-1',
         outer_wall_speed: ['200'],
         support_speed: ['150'],
+        default_acceleration: ['6000'],
+        inner_wall_acceleration: ['0'],
+        travel_jerk: '9',
+        wipe_speed: '80%',
+        fan_min_speed: ['60', '60', '60', '60'],
+        fan_max_speed: ['80', '80', '80', '80'],
+        fan_cooling_layer_time: ['80', '80', '80', '80'],
+        slow_down_layer_time: ['6', '6', '6', '6'],
+        additional_cooling_fan_speed: ['70', '70', '70', '70'],
+        during_print_exhaust_fan_speed: ['70', '70', '70', '70'],
+        complete_print_exhaust_fan_speed: ['70', '70', '70', '70'],
+        vertical_shell_speed: ['80%'],
+        optional_cooling_fan_speed: ['70'],
+        slowdown_start_speed: ['1000'],
         default_ams_type: '-1',
         ams_nozzle_idx: '0',
         prime_tower_lift_height: '-1',
@@ -1875,9 +1889,59 @@ describe('Manifold WASM Booleans & Extruded Text', () => {
     expect(outProj.raft_first_layer_expansion).toBe('2');
     expect(outProj.outer_wall_speed).toBe('200');
     expect(outProj.support_speed).toBe('150');
+    // Applied Snapmaker U1 speed, acceleration, jerk & fan/cooling settings
+    expect(outProj.default_acceleration).toBe('10000');
+    expect(outProj.inner_wall_acceleration).toBe('10000');
+    expect(outProj.travel_jerk).toBe('12');
+    expect(outProj.wipe_speed).toBe('50');
+    expect(outProj.role_based_wipe_speed).toBe('1');
+    expect(outProj.bridge_acceleration).toBe('50%');
+    expect(outProj.internal_solid_infill_acceleration).toBe('100%');
+    expect(outProj.initial_layer_travel_speed).toBe('100%');
+    expect(outProj.internal_bridge_speed).toBe('150%');
+    expect(outProj.scarf_joint_speed).toBe('100%');
+    expect(outProj.skirt_speed).toBe('50');
+    expect(outProj.min_resonance_avoidance_speed).toBe('70');
+    expect(outProj.max_resonance_avoidance_speed).toBe('120');
+    expect(outProj.auxiliary_fan).toBe('1');
+    expect(outProj.fan_speedup_overhangs).toBe('1');
+    expect(outProj.fan_speedup_time).toBe('0');
+    expect(outProj.fan_kickstart).toBe('0');
+    expect(outProj.fan_min_speed).toEqual(['100', '100', '100', '100']);
+    expect(outProj.fan_max_speed).toEqual(['100', '100', '100', '100']);
+    expect(outProj.fan_cooling_layer_time).toEqual(['100', '100', '100', '100']);
+    expect(outProj.slow_down_layer_time).toEqual(['10', '10', '10', '10']);
+    expect(outProj.additional_cooling_fan_speed).toEqual(['100', '100', '100', '100']);
+    expect(outProj.during_print_exhaust_fan_speed).toEqual(['100', '100', '100', '100']);
+    expect(outProj.complete_print_exhaust_fan_speed).toEqual(['100', '100', '100', '100']);
+    expect(outProj.internal_bridge_fan_speed).toEqual(['-1', '-1', '-1', '-1']);
+    expect(outProj.support_material_interface_fan_speed).toEqual(['-1', '-1', '-1', '-1']);
+    expect(outProj.dont_slow_down_outer_wall).toEqual(['0', '0', '0', '0']);
+    expect(outProj.filament_bridge_speed).toEqual(['25', '25', '25', '25']);
+    expect(outProj.filament_self_index).toEqual(['1', '2', '3', '4']);
+    expect(outProj.head_wrap_detect_zone).toEqual([]);
+    expect(outProj.vertical_shell_speed).toBeUndefined();
+    expect(outProj.optional_cooling_fan_speed).toBeUndefined();
+    expect(outProj.slowdown_start_speed).toBeUndefined();
     expect(outProj.default_ams_type).toBeUndefined();
     expect(outProj.ams_nozzle_idx).toBeUndefined();
     expect(outProj.prime_tower_lift_height).toBeUndefined();
+
+    // Re-importing the exported U1 3MF still strips any injected Bambu 2.x keys and preserves 4-element arrays
+    const reParsed = await parse3MF(await exportedBlob.arrayBuffer(), 'ReExportedU1');
+    reParsed.extractedPrintSettings!.rawProjectSettings!.ams_test_key = '1';
+    reParsed.extractedPrintSettings!.rawProjectSettings!.vertical_shell_speed = '80%';
+    const reExportedBlob = await export3MF(reParsed.mesh, DEFAULT_TOOLHEADS, {
+      centerOnBuildPlate: true,
+      importedPrintSettings: reParsed.extractedPrintSettings,
+      transferPrintSettings: true,
+    });
+    const reOutZip = await JSZip.loadAsync(await reExportedBlob.arrayBuffer());
+    const reOutProj = JSON.parse(await reOutZip.file('Metadata/project_settings.config')!.async('string'));
+    expect(reOutProj.ams_test_key).toBeUndefined();
+    expect(reOutProj.vertical_shell_speed).toBeUndefined();
+    expect(reOutProj.filament_bridge_speed).toEqual(['25', '25', '25', '25']);
+    expect(reOutProj.fan_min_speed).toEqual(['100', '100', '100', '100']);
   });
 
   it('detects multi-model plates via shells and 3MF object names and isolates all paint tools to the selected model', async () => {
@@ -2750,5 +2814,29 @@ describe('Smart Fill By Angle Cursor Area Selection', () => {
     const remeshedStats = computeMeshStats(remeshedFromHole);
     expect(remeshedStats.nonManifoldEdges).toBe(0);
     expect(remeshedStats.invertedNormals).toBe(0);
+
+    // Pinched non-manifold edge (two 10mm cubes touching along an edge -> cnt=4 edge) repairs to 0 non-manifold edges
+    const cubeA = createPrimitiveMeshData('cube', 10, 0);
+    const cubeB = createPrimitiveMeshData('cube', 10, 2);
+    // Offset cubeB by +10 in X and +10 in Y so edge (x=5, y=5, z=0..10) is shared by 4 triangles
+    for (let i = 0; i < cubeB.positions.length; i += 3) {
+      cubeB.positions[i] += 10;
+      cubeB.positions[i + 1] += 10;
+    }
+    const pinchPos = new Float32Array(cubeA.positions.length + cubeB.positions.length);
+    pinchPos.set(cubeA.positions, 0);
+    pinchPos.set(cubeB.positions, cubeA.positions.length);
+    const pinchTh = new Uint8Array(cubeA.faceToolheads.length + cubeB.faceToolheads.length);
+    pinchTh.set(cubeA.faceToolheads, 0);
+    pinchTh.set(cubeB.faceToolheads, cubeA.faceToolheads.length);
+    const pinchedMesh = { name: 'PinchedCubes', positions: pinchPos, faceToolheads: pinchTh };
+
+    const beforePinch = computeMeshStats(pinchedMesh);
+    expect(beforePinch.nonManifoldEdges).toBeGreaterThan(0);
+    const fixedPinch = repairMeshData(pinchedMesh);
+    expect(fixedPinch.splitNonManifoldPinches).toBeGreaterThan(0);
+    const afterPinch = computeMeshStats(fixedPinch.repaired);
+    expect(afterPinch.nonManifoldEdges).toBe(0);
+    expect(afterPinch.invertedNormals).toBe(0);
   });
 });

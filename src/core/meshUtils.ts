@@ -502,8 +502,491 @@ export function computeMeshStats(
 }
 
 /**
- * Repairs degenerate faces, tiny debris shells, inconsistent triangle winding,
- * and inverted shell normals while preserving toolhead assignments.
+ * Separates non-manifold edges (>=3 incident triangles) and pinched vertices by nudging
+ * disconnected local triangle umbrella fans apart by ~0.0005 mm (well above WELD_PRECISION).
+ */
+function splitNonManifoldPinches(positions: Float32Array): number {
+  if (analyzeTopology(positions).nonManifoldEdges === 0) return 0;
+  let splitCount = 0;
+
+  for (let pass = 0; pass < 3; pass++) {
+    const { uniquePositions, uniqueVertCount, vertexIds } = weldVerticesFlat(positions);
+    const triCount = Math.floor(positions.length / 9);
+    if (triCount === 0) break;
+
+    interface EdgeInc {
+      t: number;
+      a: number;
+      opp: number;
+    }
+    const edgeMap = new Map<string, EdgeInc[]>();
+    const vertTris: number[][] = Array.from({ length: uniqueVertCount }, () => []);
+
+    for (let t = 0; t < triCount; t++) {
+      const b = t * 3;
+      const v0 = vertexIds[b];
+      const v1 = vertexIds[b + 1];
+      const v2 = vertexIds[b + 2];
+      const vs = [v0, v1, v2];
+      for (let k = 0; k < 3; k++) {
+        vertTris[vs[k]].push(t);
+        const a = vs[k];
+        const c = vs[(k + 1) % 3];
+        if (a === c) continue;
+        const uk = a < c ? `${a}_${c}` : `${c}_${a}`;
+        let list = edgeMap.get(uk);
+        if (!list) {
+          list = [];
+          edgeMap.set(uk, list);
+        }
+        list.push({ t, a, opp: vs[(k + 2) % 3] });
+      }
+    }
+
+    const suspectVerts = new Set<number>();
+    const triPairOnEdge = new Map<string, number>();
+
+    for (const [uk, list] of edgeMap) {
+      if (list.length === 2) {
+        triPairOnEdge.set(`${list[0].t}_${uk}`, list[1].t);
+        triPairOnEdge.set(`${list[1].t}_${uk}`, list[0].t);
+        continue;
+      }
+      if (list.length < 3) continue;
+
+      const sep = uk.indexOf('_');
+      const u0 = Number(uk.slice(0, sep));
+      const u1 = Number(uk.slice(sep + 1));
+      suspectVerts.add(u0);
+      suspectVerts.add(u1);
+
+      if (list.length % 2 === 0) {
+        const ex = uniquePositions[u1 * 3] - uniquePositions[u0 * 3];
+        const ey = uniquePositions[u1 * 3 + 1] - uniquePositions[u0 * 3 + 1];
+        const ez = uniquePositions[u1 * 3 + 2] - uniquePositions[u0 * 3 + 2];
+        const eLen = Math.hypot(ex, ey, ez) || 1;
+        const ax = ex / eLen, ay = ey / eLen, az = ez / eLen;
+        const rx = Math.abs(ax) < 0.9 ? 1 : 0;
+        const ry = Math.abs(ax) < 0.9 ? 0 : 1;
+        let bx = -az * ry, by = az * rx, bz = ax * ry - ay * rx;
+        const bLen = Math.hypot(bx, by, bz) || 1;
+        bx /= bLen; by /= bLen; bz /= bLen;
+        const cx = ay * bz - az * by;
+        const cy = az * bx - ax * bz;
+        const cz = ax * by - ay * bx;
+
+        const withAngles = list
+          .map((item) => {
+            const px = uniquePositions[item.opp * 3] - uniquePositions[u0 * 3];
+            const py = uniquePositions[item.opp * 3 + 1] - uniquePositions[u0 * 3 + 1];
+            const pz = uniquePositions[item.opp * 3 + 2] - uniquePositions[u0 * 3 + 2];
+            return {
+              ...item,
+              angle: Math.atan2(px * cx + py * cy + pz * cz, px * bx + py * by + pz * bz),
+            };
+          })
+          .sort((p, q) => p.angle - q.angle);
+
+        const scoreShift = (shift: number) => {
+          let score = 0;
+          for (let i = 0; i < withAngles.length; i += 2) {
+            const p = withAngles[(i + shift) % withAngles.length];
+            const q = withAngles[(i + shift + 1) % withAngles.length];
+            if (p.a !== q.a) score += 2;
+          }
+          return score;
+        };
+        const shift = scoreShift(1) > scoreShift(0) ? 1 : 0;
+        for (let i = 0; i < withAngles.length; i += 2) {
+          const p = withAngles[(i + shift) % withAngles.length];
+          const q = withAngles[(i + shift + 1) % withAngles.length];
+          triPairOnEdge.set(`${p.t}_${uk}`, q.t);
+          triPairOnEdge.set(`${q.t}_${uk}`, p.t);
+        }
+      }
+    }
+
+    if (pass === 0) {
+      const vMark = new Int32Array(triCount).fill(-1);
+      for (let v = 0; v < uniqueVertCount; v++) {
+        const inc = vertTris[v];
+        if (inc.length <= 2 || suspectVerts.has(v)) continue;
+        const q = [inc[0]];
+        vMark[inc[0]] = v;
+        for (let qi = 0; qi < q.length; qi++) {
+          const cur = q[qi];
+          const b = cur * 3;
+          const vs = [vertexIds[b], vertexIds[b + 1], vertexIds[b + 2]];
+          for (let k = 0; k < 3; k++) {
+            const a = vs[k], c = vs[(k + 1) % 3];
+            if (a !== v && c !== v) continue;
+            const uk = a < c ? `${a}_${c}` : `${c}_${a}`;
+            const nb = triPairOnEdge.get(`${cur}_${uk}`);
+            if (nb !== undefined && vMark[nb] !== v) {
+              vMark[nb] = v;
+              q.push(nb);
+            }
+          }
+        }
+        if (q.length !== inc.length) {
+          suspectVerts.add(v);
+        }
+      }
+    }
+
+    if (suspectVerts.size === 0) break;
+
+    let shiftedThisPass = 0;
+    const tVisited = new Int32Array(triCount).fill(-1);
+    for (const v of suspectVerts) {
+      const inc = vertTris[v];
+      if (inc.length === 0) continue;
+
+      const fans: number[][] = [];
+      for (const seed of inc) {
+        if (tVisited[seed] === v) continue;
+        const fan = [seed];
+        tVisited[seed] = v;
+        for (let qi = 0; qi < fan.length; qi++) {
+          const cur = fan[qi];
+          const b = cur * 3;
+          const vs = [vertexIds[b], vertexIds[b + 1], vertexIds[b + 2]];
+          for (let k = 0; k < 3; k++) {
+            const a = vs[k], c = vs[(k + 1) % 3];
+            if (a !== v && c !== v) continue;
+            const uk = a < c ? `${a}_${c}` : `${c}_${a}`;
+            const nb = triPairOnEdge.get(`${cur}_${uk}`);
+            if (nb !== undefined && tVisited[nb] !== v) {
+              tVisited[nb] = v;
+              fan.push(nb);
+            }
+          }
+        }
+        fans.push(fan);
+      }
+
+      if (fans.length <= 1) continue;
+
+      fans.sort((a, b) => b.length - a.length);
+      const vx0 = uniquePositions[v * 3];
+      const vy0 = uniquePositions[v * 3 + 1];
+      const vz0 = uniquePositions[v * 3 + 2];
+
+      for (let fi = 1; fi < fans.length; fi++) {
+        const fan = fans[fi];
+        let dx = 0, dy = 0, dz = 0;
+        let minEdgeLen = Infinity;
+        for (const t of fan) {
+          const b = t * 3;
+          for (let k = 0; k < 3; k++) {
+            if (vertexIds[b + k] === v) continue;
+            const ox = positions[t * 9 + k * 3] - vx0;
+            const oy = positions[t * 9 + k * 3 + 1] - vy0;
+            const oz = positions[t * 9 + k * 3 + 2] - vz0;
+            const el = Math.hypot(ox, oy, oz);
+            if (el > 1e-6) {
+              if (el < minEdgeLen) minEdgeLen = el;
+              dx += ox / el;
+              dy += oy / el;
+              dz += oz / el;
+            }
+          }
+        }
+        let dLen = Math.hypot(dx, dy, dz);
+        if (dLen < 1e-9) {
+          dx = fi & 1 ? 1 : 0;
+          dy = fi & 2 ? 1 : 0.7;
+          dz = 0.5;
+          dLen = Math.hypot(dx, dy, dz);
+        }
+        const step = Math.min(0.0006 * fi, Math.max(0.00025, minEdgeLen * 0.25));
+        const sx = (dx / dLen) * step;
+        const sy = (dy / dLen) * step;
+        const sz = (dz / dLen) * step;
+
+        for (const t of fan) {
+          const b = t * 3;
+          for (let k = 0; k < 3; k++) {
+            if (vertexIds[b + k] === v) {
+              positions[t * 9 + k * 3] += sx;
+              positions[t * 9 + k * 3 + 1] += sy;
+              positions[t * 9 + k * 3 + 2] += sz;
+            }
+          }
+        }
+        shiftedThisPass++;
+      }
+    }
+
+    splitCount += shiftedThisPass;
+    if (shiftedThisPass === 0) break;
+    topologyCache.delete(positions);
+  }
+
+  return splitCount;
+}
+
+function quantTriKey(
+  x0: number, y0: number, z0: number,
+  x1: number, y1: number, z1: number,
+  x2: number, y2: number, z2: number
+): boolean {
+  const qx0 = Math.round(x0 * WELD_PRECISION) | 0;
+  const qy0 = Math.round(y0 * WELD_PRECISION) | 0;
+  const qz0 = Math.round(z0 * WELD_PRECISION) | 0;
+  const qx1 = Math.round(x1 * WELD_PRECISION) | 0;
+  const qy1 = Math.round(y1 * WELD_PRECISION) | 0;
+  const qz1 = Math.round(z1 * WELD_PRECISION) | 0;
+  const qx2 = Math.round(x2 * WELD_PRECISION) | 0;
+  const qy2 = Math.round(y2 * WELD_PRECISION) | 0;
+  const qz2 = Math.round(z2 * WELD_PRECISION) | 0;
+  if (
+    (qx0 === qx1 && qy0 === qy1 && qz0 === qz1) ||
+    (qx1 === qx2 && qy1 === qy2 && qz1 === qz2) ||
+    (qx2 === qx0 && qy2 === qy0 && qz2 === qz0)
+  ) {
+    return false;
+  }
+  const ux = x1 - x0, uy = y1 - y0, uz = z1 - z0;
+  const vx = x2 - x0, vy = y2 - y0, vz = z2 - z0;
+  return Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx) >= 1e-12;
+}
+
+/**
+ * Subdivides any residual non-manifold edge (>= 3 incident triangles) at slightly separated
+ * edge midpoints per sheet pair so remaining pinches become manifold cnt=2 edges.
+ */
+function splitRemainingNonManifoldEdgesAtMidpoint(
+  positions: Float32Array,
+  faceToolheads: Uint8Array,
+  faceParts?: Uint32Array,
+  originalToolheads?: Uint8Array
+): {
+  positions: Float32Array;
+  faceToolheads: Uint8Array;
+  faceParts?: Uint32Array;
+  originalToolheads?: Uint8Array;
+  splitEdges: number;
+} {
+  const { uniquePositions, vertexIds } = weldVerticesFlat(positions);
+  const triCount = Math.floor(positions.length / 9);
+  interface MidEdgeInc {
+    t: number;
+    a: number;
+    oppIdx: number;
+    edgeLocalIdx: number;
+  }
+  const edgeMap = new Map<string, MidEdgeInc[]>();
+
+  for (let t = 0; t < triCount; t++) {
+    const b = t * 3;
+    const vs = [vertexIds[b], vertexIds[b + 1], vertexIds[b + 2]];
+    for (let k = 0; k < 3; k++) {
+      const a = vs[k];
+      const c = vs[(k + 1) % 3];
+      if (a === c) continue;
+      const uk = a < c ? `${a}_${c}` : `${c}_${a}`;
+      let list = edgeMap.get(uk);
+      if (!list) {
+        list = [];
+        edgeMap.set(uk, list);
+      }
+      list.push({ t, a, oppIdx: (k + 2) % 3, edgeLocalIdx: k });
+    }
+  }
+
+  // Pick at most one non-manifold edge per triangle so splits don't conflict on the same triangle
+  const triSplit = new Map<number, { k: number; mx: number; my: number; mz: number }>();
+  let splitEdges = 0;
+
+  for (const [uk, list] of edgeMap) {
+    if (list.length < 3) continue;
+    if (list.some((item) => triSplit.has(item.t))) continue;
+
+    const sep = uk.indexOf('_');
+    const u0 = Number(uk.slice(0, sep));
+    const u1 = Number(uk.slice(sep + 1));
+    const x0 = uniquePositions[u0 * 3], y0 = uniquePositions[u0 * 3 + 1], z0 = uniquePositions[u0 * 3 + 2];
+    const x1 = uniquePositions[u1 * 3], y1 = uniquePositions[u1 * 3 + 1], z1 = uniquePositions[u1 * 3 + 2];
+    const mxBase = (x0 + x1) * 0.5;
+    const myBase = (y0 + y1) * 0.5;
+    const mzBase = (z0 + z1) * 0.5;
+
+    // Group into pairs by cyclic angle around edge axis u0->u1 (or pairwise for odd/fan edges)
+    const ex = x1 - x0, ey = y1 - y0, ez = z1 - z0;
+    const eLen = Math.hypot(ex, ey, ez) || 1;
+    const ax = ex / eLen, ay = ey / eLen, az = ez / eLen;
+    const rx = Math.abs(ax) < 0.9 ? 1 : 0;
+    const ry = Math.abs(ax) < 0.9 ? 0 : 1;
+    let bx = -az * ry, by = az * rx, bz = ax * ry - ay * rx;
+    const bLen = Math.hypot(bx, by, bz) || 1;
+    bx /= bLen; by /= bLen; bz /= bLen;
+    const cx = ay * bz - az * by, cy = az * bx - ax * bz, cz = ax * by - ay * bx;
+
+    const sorted = list
+      .map((item) => {
+        const oi = item.t * 9 + item.oppIdx * 3;
+        const px = positions[oi] - x0;
+        const py = positions[oi + 1] - y0;
+        const pz = positions[oi + 2] - z0;
+        return {
+          ...item,
+          angle: Math.atan2(px * cx + py * cy + pz * cz, px * bx + py * by + pz * bz),
+        };
+      })
+      .sort((p, q) => p.angle - q.angle);
+
+    let shift = 0;
+    if (sorted.length % 2 === 0) {
+      const scoreShift = (s: number) => {
+        let sc = 0;
+        for (let i = 0; i < sorted.length; i += 2) {
+          if (sorted[(i + s) % sorted.length].a !== sorted[(i + s + 1) % sorted.length].a) sc++;
+        }
+        return sc;
+      };
+      if (scoreShift(1) > scoreShift(0)) shift = 1;
+    }
+
+    for (let i = 0; i < sorted.length; i += 2) {
+      const pair = [sorted[(i + shift) % sorted.length]];
+      if (i + 1 < sorted.length) pair.push(sorted[(i + shift + 1) % sorted.length]);
+
+      let dx = 0, dy = 0, dz = 0;
+      for (const p of pair) {
+        const oi = p.t * 9 + p.oppIdx * 3;
+        const px = positions[oi] - mxBase;
+        const py = positions[oi + 1] - myBase;
+        const pz = positions[oi + 2] - mzBase;
+        const pl = Math.hypot(px, py, pz) || 1;
+        dx += px / pl;
+        dy += py / pl;
+        dz += pz / pl;
+      }
+      let dl = Math.hypot(dx, dy, dz);
+      if (dl < 1e-9) {
+        dx = cx; dy = cy; dz = cz;
+        dl = 1;
+      }
+      const groupIdx = Math.floor(i / 2);
+      const offset = groupIdx === 0 ? 0 : Math.min(0.0005 * groupIdx, Math.max(0.00025, eLen * 0.1));
+      const mx = mxBase + (dx / dl) * offset;
+      const my = myBase + (dy / dl) * offset;
+      const mz = mzBase + (dz / dl) * offset;
+
+      for (const p of pair) {
+        triSplit.set(p.t, { k: p.edgeLocalIdx, mx, my, mz });
+      }
+    }
+    splitEdges++;
+  }
+
+  if (splitEdges === 0) {
+    return { positions, faceToolheads, faceParts, originalToolheads, splitEdges: 0 };
+  }
+
+  const outCount = triCount + triSplit.size;
+  const nextPos = new Float32Array(outCount * 9);
+  const nextTh = new Uint8Array(outCount);
+  const nextParts = faceParts ? new Uint32Array(outCount) : undefined;
+  const nextOrig = originalToolheads ? new Uint8Array(outCount) : undefined;
+  let dst = 0;
+
+  for (let t = 0; t < triCount; t++) {
+    const sp = triSplit.get(t);
+    const srcOff = t * 9;
+    if (!sp) {
+      for (let m = 0; m < 9; m++) nextPos[dst * 9 + m] = positions[srcOff + m];
+      nextTh[dst] = faceToolheads[t];
+      if (nextParts && faceParts) nextParts[dst] = faceParts[t];
+      if (nextOrig && originalToolheads) nextOrig[dst] = originalToolheads[t];
+      dst++;
+      continue;
+    }
+
+    const i0 = sp.k;
+    const i1 = (sp.k + 1) % 3;
+    const i2 = (sp.k + 2) % 3;
+    const v0x = positions[srcOff + i0 * 3], v0y = positions[srcOff + i0 * 3 + 1], v0z = positions[srcOff + i0 * 3 + 2];
+    const v1x = positions[srcOff + i1 * 3], v1y = positions[srcOff + i1 * 3 + 1], v1z = positions[srcOff + i1 * 3 + 2];
+    const v2x = positions[srcOff + i2 * 3], v2y = positions[srcOff + i2 * 3 + 1], v2z = positions[srcOff + i2 * 3 + 2];
+
+    // Triangle A: (v0, M, v2)
+    nextPos.set([v0x, v0y, v0z, sp.mx, sp.my, sp.mz, v2x, v2y, v2z], dst * 9);
+    nextTh[dst] = faceToolheads[t];
+    if (nextParts && faceParts) nextParts[dst] = faceParts[t];
+    if (nextOrig && originalToolheads) nextOrig[dst] = originalToolheads[t];
+    dst++;
+
+    // Triangle B: (M, v1, v2)
+    nextPos.set([sp.mx, sp.my, sp.mz, v1x, v1y, v1z, v2x, v2y, v2z], dst * 9);
+    nextTh[dst] = faceToolheads[t];
+    if (nextParts && faceParts) nextParts[dst] = faceParts[t];
+    if (nextOrig && originalToolheads) nextOrig[dst] = originalToolheads[t];
+    dst++;
+  }
+
+  return { positions: nextPos, faceToolheads: nextTh, faceParts: nextParts, originalToolheads: nextOrig, splitEdges };
+}
+
+function dropTinyShellsPass(
+  positions: Float32Array,
+  faceToolheads: Uint8Array,
+  faceParts?: Uint32Array,
+  originalToolheads?: Uint8Array
+): {
+  positions: Float32Array;
+  faceToolheads: Uint8Array;
+  faceParts?: Uint32Array;
+  originalToolheads?: Uint8Array;
+  removedTinyShells: number;
+} {
+  const topo = analyzeTopology(positions);
+  let removedTinyShells = 0;
+  if (topo.shellCount <= 1) {
+    return { positions, faceToolheads, faceParts, originalToolheads, removedTinyShells: 0 };
+  }
+  let maxShellSize = 0;
+  for (let s = 0; s < topo.shellCount; s++) {
+    if (topo.shellSizes[s] > maxShellSize) maxShellSize = topo.shellSizes[s];
+  }
+  const minShellKeep = maxShellSize >= 100 ? Math.max(4, maxShellSize * 0.002) : 4;
+  const dropShell = new Uint8Array(topo.shellCount);
+  for (let s = 0; s < topo.shellCount; s++) {
+    if (topo.shellSizes[s] < minShellKeep) {
+      dropShell[s] = 1;
+      removedTinyShells++;
+    }
+  }
+  if (removedTinyShells === 0) {
+    return { positions, faceToolheads, faceParts, originalToolheads, removedTinyShells: 0 };
+  }
+  let keptCount = 0;
+  for (let t = 0; t < topo.triCount; t++) {
+    if (!dropShell[topo.triShellId[t]]) keptCount++;
+  }
+  const nextPos = new Float32Array(keptCount * 9);
+  const nextTh = new Uint8Array(keptCount);
+  const nextParts = faceParts ? new Uint32Array(keptCount) : undefined;
+  const nextOrig = originalToolheads ? new Uint8Array(keptCount) : undefined;
+  let k = 0;
+  for (let t = 0; t < topo.triCount; t++) {
+    if (dropShell[topo.triShellId[t]]) continue;
+    const srcOff = t * 9;
+    const dstOff = k * 9;
+    for (let m = 0; m < 9; m++) nextPos[dstOff + m] = positions[srcOff + m];
+    nextTh[k] = faceToolheads[t];
+    if (nextParts && faceParts) nextParts[k] = faceParts[t];
+    if (nextOrig && originalToolheads) nextOrig[k] = originalToolheads[t];
+    k++;
+  }
+  return { positions: nextPos, faceToolheads: nextTh, faceParts: nextParts, originalToolheads: nextOrig, removedTinyShells };
+}
+
+/**
+ * Repairs degenerate faces, tiny debris shells, non-manifold edge/vertex pinches,
+ * closed boundary holes, inconsistent triangle winding, and inverted shell normals
+ * while preserving toolhead assignments.
  */
 export function repairMeshData(mesh: EditableMeshData): {
   repaired: EditableMeshData;
@@ -512,9 +995,31 @@ export function repairMeshData(mesh: EditableMeshData): {
   removedTinyShells: number;
   flippedTriangles: number;
   filledHoleTriangles: number;
+  splitNonManifoldPinches: number;
 } {
   const srcTriCount = getTriangleCount(mesh);
-  const { vertexIds: rawVertIds } = weldVerticesFlat(mesh.positions);
+  const preTopo = analyzeTopology(mesh.positions);
+  const rawVertIds = preTopo.vertexIds;
+
+  // Build collapsed-edge multiplicity lookup only when raw mesh has non-manifold/boundary edges
+  let rawEdgeCounts: Map<number, number> | null = null;
+  const EDGE_STRIDE = 67108864;
+  if (preTopo.nonManifoldEdges > 0) {
+    rawEdgeCounts = new Map<number, number>();
+    for (let t = 0; t < srcTriCount; t++) {
+      const b = t * 3;
+      const vs = [rawVertIds[b], rawVertIds[b + 1], rawVertIds[b + 2]];
+      for (let k = 0; k < 3; k++) {
+        const a = vs[k], c = vs[(k + 1) % 3];
+        if (a === c) continue;
+        const lo = a < c ? a : c;
+        const hi = a < c ? c : a;
+        const uk = hi * EDGE_STRIDE + lo;
+        rawEdgeCounts.set(uk, (rawEdgeCounts.get(uk) ?? 0) + 1);
+      }
+    }
+  }
+
   const cleanPos: number[] = [];
   const cleanTh: number[] = [];
   const cleanParts: number[] = [];
@@ -525,7 +1030,7 @@ export function repairMeshData(mesh: EditableMeshData): {
   let removedDuplicates = 0;
   const seenTriKeys = new Set<string>();
 
-  // 1. Remove zero-area / degenerate triangles and exact duplicate faces
+  // 1. Remove zero-area faces, non-manifold collapsed slivers, and exact duplicate faces
   for (let t = 0; t < srcTriCount; t++) {
     const i = t * 9;
     const ax = mesh.positions[i],
@@ -538,6 +1043,14 @@ export function repairMeshData(mesh: EditableMeshData): {
       cy = mesh.positions[i + 7],
       cz = mesh.positions[i + 8];
 
+    const v0 = rawVertIds[t * 3];
+    const v1 = rawVertIds[t * 3 + 1];
+    const v2 = rawVertIds[t * 3 + 2];
+    const hasExactSameCoords =
+      (ax === bx && ay === by && az === bz) ||
+      (bx === cx && by === cy && bz === cz) ||
+      (cx === ax && cy === ay && cz === az);
+
     const ux = bx - ax,
       uy = by - ay,
       uz = bz - az;
@@ -549,18 +1062,25 @@ export function repairMeshData(mesh: EditableMeshData): {
     const nz = ux * vy - uy * vx;
     const area2 = Math.hypot(nx, ny, nz);
 
-    if (area2 < 1e-8) {
+    if (hasExactSameCoords || (area2 < 1e-12 && preTopo.nonManifoldEdges > 0)) {
       removedDegenerate++;
       continue;
     }
 
-    const v0 = rawVertIds[t * 3];
-    const v1 = rawVertIds[t * 3 + 1];
-    const v2 = rawVertIds[t * 3 + 2];
-    if (v0 === v1 || v1 === v2 || v2 === v0) {
-      removedDegenerate++;
-      continue;
+    if (rawEdgeCounts && (v0 === v1 || v1 === v2 || v2 === v0)) {
+      const pairs: [number, number][] = [[v0, v1], [v1, v2], [v2, v0]];
+      const hasSharedSpanEdge = pairs.some(([a, c]) => {
+        if (a === c) return false;
+        const lo = a < c ? a : c;
+        const hi = a < c ? c : a;
+        return (rawEdgeCounts!.get(hi * EDGE_STRIDE + lo) ?? 0) >= 3;
+      });
+      if (hasSharedSpanEdge || (v0 === v1 && v1 === v2)) {
+        removedDegenerate++;
+        continue;
+      }
     }
+
     const s0 = Math.min(v0, v1, v2);
     const s2 = Math.max(v0, v1, v2);
     const s1 = v0 + v1 + v2 - s0 - s2;
@@ -582,59 +1102,243 @@ export function repairMeshData(mesh: EditableMeshData): {
   let faceParts = hasParts ? new Uint32Array(cleanParts) : undefined;
   let originalToolheads = hasOrig ? new Uint8Array(cleanOrig) : undefined;
 
-  // 2. Analyze shells and remove tiny disconnected debris (< 4 tris or < 0.2% of largest shell when multi-shell)
-  const topo = analyzeTopology(positions);
-  let removedTinyShells = 0;
-  if (topo.shellCount > 1) {
-    let maxShellSize = 0;
-    for (let s = 0; s < topo.shellCount; s++) {
-      if (topo.shellSizes[s] > maxShellSize) maxShellSize = topo.shellSizes[s];
-    }
-    const minShellKeep = maxShellSize >= 100 ? Math.max(4, maxShellSize * 0.002) : 4;
-    const dropShell = new Uint8Array(topo.shellCount);
-    for (let s = 0; s < topo.shellCount; s++) {
-      if (topo.shellSizes[s] < minShellKeep) {
-        dropShell[s] = 1;
-        removedTinyShells++;
-      }
-    }
+  // 2. Remove tiny disconnected debris before and after separating non-manifold pinches
+  const tiny1 = dropTinyShellsPass(positions, faceToolheads, faceParts, originalToolheads);
+  positions = tiny1.positions;
+  faceToolheads = tiny1.faceToolheads;
+  faceParts = tiny1.faceParts;
+  originalToolheads = tiny1.originalToolheads;
+  let removedTinyShells = tiny1.removedTinyShells;
 
-    if (removedTinyShells > 0) {
-      let keptCount = 0;
-      for (let t = 0; t < topo.triCount; t++) {
-        if (!dropShell[topo.triShellId[t]]) keptCount++;
-      }
-      const nextPos = new Float32Array(keptCount * 9);
-      const nextTh = new Uint8Array(keptCount);
-      const nextParts = faceParts ? new Uint32Array(keptCount) : undefined;
-      const nextOrig = originalToolheads ? new Uint8Array(keptCount) : undefined;
-      let k = 0;
-      for (let t = 0; t < topo.triCount; t++) {
-        if (dropShell[topo.triShellId[t]]) continue;
-        const srcOff = t * 9;
-        const dstOff = k * 9;
-        nextPos[dstOff] = positions[srcOff];
-        nextPos[dstOff + 1] = positions[srcOff + 1];
-        nextPos[dstOff + 2] = positions[srcOff + 2];
-        nextPos[dstOff + 3] = positions[srcOff + 3];
-        nextPos[dstOff + 4] = positions[srcOff + 4];
-        nextPos[dstOff + 5] = positions[srcOff + 5];
-        nextPos[dstOff + 6] = positions[srcOff + 6];
-        nextPos[dstOff + 7] = positions[srcOff + 7];
-        nextPos[dstOff + 8] = positions[srcOff + 8];
-        nextTh[k] = faceToolheads[t];
-        if (nextParts && faceParts) nextParts[k] = faceParts[t];
-        if (nextOrig && originalToolheads) nextOrig[k] = originalToolheads[t];
-        k++;
-      }
-      positions = nextPos;
-      faceToolheads = nextTh;
-      faceParts = nextParts;
-      originalToolheads = nextOrig;
+  // 3. Separate non-manifold edge/vertex pinches (plus midpoint fallback for looped single-edge pinches)
+  let splitPinches = splitNonManifoldPinches(positions);
+  if (splitPinches > 0) {
+    topologyCache.delete(positions);
+  }
+  if (analyzeTopology(positions).nonManifoldEdges > 0) {
+    const midSplit = splitRemainingNonManifoldEdgesAtMidpoint(
+      positions,
+      faceToolheads,
+      faceParts,
+      originalToolheads
+    );
+    if (midSplit.splitEdges > 0) {
+      positions = midSplit.positions;
+      faceToolheads = midSplit.faceToolheads;
+      faceParts = midSplit.faceParts;
+      originalToolheads = midSplit.originalToolheads;
+      splitPinches += midSplit.splitEdges;
+      topologyCache.delete(positions);
     }
   }
 
-  // 3. Enforce consistent winding per shell and positive signed volume
+  const tiny2 = dropTinyShellsPass(positions, faceToolheads, faceParts, originalToolheads);
+  positions = tiny2.positions;
+  faceToolheads = tiny2.faceToolheads;
+  faceParts = tiny2.faceParts;
+  originalToolheads = tiny2.originalToolheads;
+  removedTinyShells += tiny2.removedTinyShells;
+
+  // 4. Cap closed boundary holes (edges referenced by only 1 triangle) safely without emitting degenerate tris
+  let filledHoleTriangles = 0;
+  const topoPreHole = analyzeTopology(positions);
+  if (topoPreHole.nonManifoldEdges > 0 && topoPreHole.triCount > 0) {
+    const edgeCounts = new Map<string, number>();
+    const directedTri = new Map<string, number>();
+    const vIds = topoPreHole.vertexIds;
+    const uPos = topoPreHole.uniquePositions;
+
+    for (let t = 0; t < topoPreHole.triCount; t++) {
+      const b = t * 3;
+      const vs = [vIds[b], vIds[b + 1], vIds[b + 2]];
+      for (let k = 0; k < 3; k++) {
+        const a = vs[k];
+        const c = vs[(k + 1) % 3];
+        const uKey = a < c ? `${a}_${c}` : `${c}_${a}`;
+        edgeCounts.set(uKey, (edgeCounts.get(uKey) ?? 0) + 1);
+        directedTri.set(`${a}_${c}`, t);
+      }
+    }
+
+    interface BoundaryEdge {
+      from: number;
+      to: number;
+      tri: number;
+      used: boolean;
+    }
+    const boundaryEdges: BoundaryEdge[] = [];
+    const outgoing = new Map<number, number[]>();
+
+    for (const [uKey, cnt] of edgeCounts.entries()) {
+      if (cnt !== 1) continue;
+      const sep = uKey.indexOf('_');
+      const a = Number(uKey.slice(0, sep));
+      const c = Number(uKey.slice(sep + 1));
+      let from = a;
+      let to = c;
+      let tri = directedTri.get(`${a}_${c}`);
+      if (tri === undefined) {
+        from = c;
+        to = a;
+        tri = directedTri.get(`${c}_${a}`);
+      }
+      if (tri === undefined) continue;
+      const idx = boundaryEdges.length;
+      boundaryEdges.push({ from, to, tri, used: false });
+      let list = outgoing.get(from);
+      if (!list) {
+        list = [];
+        outgoing.set(from, list);
+      }
+      list.push(idx);
+    }
+
+    if (boundaryEdges.length >= 3) {
+      const holePos: number[] = [];
+      const holeTh: number[] = [];
+      const holeParts: number[] = [];
+      const holeOrig: number[] = [];
+
+      const pushCapTri = (
+        x0: number, y0: number, z0: number,
+        x1: number, y1: number, z1: number,
+        x2: number, y2: number, z2: number,
+        refTri: number
+      ) => {
+        if (!quantTriKey(x0, y0, z0, x1, y1, z1, x2, y2, z2)) return false;
+        holePos.push(x0, y0, z0, x1, y1, z1, x2, y2, z2);
+        holeTh.push(faceToolheads[refTri] ?? 0);
+        if (faceParts) holeParts.push(faceParts[refTri] ?? 0);
+        if (originalToolheads) holeOrig.push(originalToolheads[refTri] ?? 0);
+        filledHoleTriangles++;
+        return true;
+      };
+
+      for (let startIdx = 0; startIdx < boundaryEdges.length; startIdx++) {
+        const startEdge = boundaryEdges[startIdx];
+        if (startEdge.used) continue;
+
+        const loopEdges: BoundaryEdge[] = [startEdge];
+        startEdge.used = true;
+        let currVert = startEdge.to;
+        let closed = false;
+        const maxLoop = Math.min(2000, boundaryEdges.length + 1);
+
+        while (loopEdges.length < maxLoop) {
+          if (currVert === startEdge.from) {
+            closed = true;
+            break;
+          }
+          const candList = outgoing.get(currVert);
+          if (!candList) break;
+          let picked: BoundaryEdge | null = null;
+          for (let ci = 0; ci < candList.length; ci++) {
+            const be = boundaryEdges[candList[ci]];
+            if (!be.used) {
+              picked = be;
+              break;
+            }
+          }
+          if (!picked) break;
+          picked.used = true;
+          loopEdges.push(picked);
+          currVert = picked.to;
+        }
+
+        if (!closed || loopEdges.length < 3) continue;
+
+        if (loopEdges.length === 3) {
+          const v0 = loopEdges[0].from;
+          const v1 = loopEdges[1].from;
+          const v2 = loopEdges[2].from;
+          pushCapTri(
+            uPos[v0 * 3], uPos[v0 * 3 + 1], uPos[v0 * 3 + 2],
+            uPos[v2 * 3], uPos[v2 * 3 + 1], uPos[v2 * 3 + 2],
+            uPos[v1 * 3], uPos[v1 * 3 + 1], uPos[v1 * 3 + 2],
+            loopEdges[0].tri
+          );
+        } else {
+          let cx = 0, cy = 0, cz = 0;
+          for (let li = 0; li < loopEdges.length; li++) {
+            const v = loopEdges[li].from;
+            cx += uPos[v * 3];
+            cy += uPos[v * 3 + 1];
+            cz += uPos[v * 3 + 2];
+          }
+          cx /= loopEdges.length;
+          cy /= loopEdges.length;
+          cz /= loopEdges.length;
+
+          let centroidValid = true;
+          for (let li = 0; li < loopEdges.length; li++) {
+            const be = loopEdges[li];
+            if (
+              !quantTriKey(
+                uPos[be.to * 3], uPos[be.to * 3 + 1], uPos[be.to * 3 + 2],
+                uPos[be.from * 3], uPos[be.from * 3 + 1], uPos[be.from * 3 + 2],
+                cx, cy, cz
+              )
+            ) {
+              centroidValid = false;
+              break;
+            }
+          }
+
+          if (centroidValid) {
+            for (let li = 0; li < loopEdges.length; li++) {
+              const be = loopEdges[li];
+              pushCapTri(
+                uPos[be.to * 3], uPos[be.to * 3 + 1], uPos[be.to * 3 + 2],
+                uPos[be.from * 3], uPos[be.from * 3 + 1], uPos[be.from * 3 + 2],
+                cx, cy, cz,
+                be.tri
+              );
+            }
+          } else {
+            const anchor = loopEdges[0].from;
+            for (let li = 1; li < loopEdges.length - 1; li++) {
+              const va = loopEdges[li].from;
+              const vb = loopEdges[li + 1].from;
+              pushCapTri(
+                uPos[anchor * 3], uPos[anchor * 3 + 1], uPos[anchor * 3 + 2],
+                uPos[vb * 3], uPos[vb * 3 + 1], uPos[vb * 3 + 2],
+                uPos[va * 3], uPos[va * 3 + 1], uPos[va * 3 + 2],
+                loopEdges[li].tri
+              );
+            }
+          }
+        }
+      }
+
+      if (filledHoleTriangles > 0) {
+        const mergedPos = new Float32Array(positions.length + holePos.length);
+        mergedPos.set(positions);
+        mergedPos.set(holePos, positions.length);
+        positions = mergedPos;
+
+        const mergedTh = new Uint8Array(faceToolheads.length + holeTh.length);
+        mergedTh.set(faceToolheads);
+        mergedTh.set(holeTh, faceToolheads.length);
+        faceToolheads = mergedTh;
+
+        if (faceParts) {
+          const mergedParts = new Uint32Array(faceParts.length + holeParts.length);
+          mergedParts.set(faceParts);
+          mergedParts.set(holeParts, faceParts.length);
+          faceParts = mergedParts;
+        }
+        if (originalToolheads) {
+          const mergedOrig = new Uint8Array(originalToolheads.length + holeOrig.length);
+          mergedOrig.set(originalToolheads);
+          mergedOrig.set(holeOrig, originalToolheads.length);
+          originalToolheads = mergedOrig;
+        }
+        topologyCache.delete(positions);
+      }
+    }
+  }
+
+  // 5. Enforce consistent winding per shell, flip minority inverted faces, and orient signed volume outward
   const topo2 = analyzeTopology(positions);
   const visited = new Uint8Array(topo2.triCount);
   const queue = new Int32Array(topo2.triCount);
@@ -712,6 +1416,40 @@ export function repairMeshData(mesh: EditableMeshData): {
       }
     }
 
+    // Iterative pass: flip any isolated triangle with more inverted manifold neighbors than consistent ones
+    for (let fixPass = 0; fixPass < 6; fixPass++) {
+      let flippedInPass = 0;
+      for (let idx = 0; idx < tailRef.v; idx++) {
+        const t = queue[idx];
+        const v0 = topo2.vertexIds[t * 3];
+        const v1 = topo2.vertexIds[t * 3 + 1];
+        const v2 = topo2.vertexIds[t * 3 + 2];
+        const edges: [number, number][] = [
+          [v0, v1],
+          [v1, v2],
+          [v2, v0],
+        ];
+        let invCnt = 0;
+        let okCnt = 0;
+        const nBase = t * 3;
+        for (let ek = 0; ek < 3; ek++) {
+          const [ea, eb] = edges[ek];
+          for (let nk = 0; nk < 3; nk++) {
+            const nb = topo2.triNeighborsFlat[nBase + nk];
+            if (nb === -1) break;
+            const d = getEdgeDir(nb, ea, eb);
+            if (d === 1) invCnt++;
+            else if (d === -1) okCnt++;
+          }
+        }
+        if (invCnt > okCnt) {
+          flipTri(t);
+          flippedInPass++;
+        }
+      }
+      if (flippedInPass === 0) break;
+    }
+
     // Check signed volume of shell
     let signedVol6 = 0;
     for (let idx = 0; idx < tailRef.v; idx++) {
@@ -736,171 +1474,6 @@ export function repairMeshData(mesh: EditableMeshData): {
     topologyCache.delete(positions);
   }
 
-  // 4. Cap closed boundary holes (edges referenced by only 1 triangle) while matching surrounding paint & winding
-  let filledHoleTriangles = 0;
-  const topo3 = flippedTriangles > 0 ? analyzeTopology(positions) : topo2;
-  if (topo3.nonManifoldEdges > 0 && topo3.triCount > 0) {
-    const edgeCounts = new Map<string, number>();
-    const directedTri = new Map<string, number>();
-    const vIds = topo3.vertexIds;
-    const uPos = topo3.uniquePositions;
-
-    for (let t = 0; t < topo3.triCount; t++) {
-      const b = t * 3;
-      const vs = [vIds[b], vIds[b + 1], vIds[b + 2]];
-      for (let k = 0; k < 3; k++) {
-        const a = vs[k];
-        const c = vs[(k + 1) % 3];
-        const uKey = a < c ? `${a}_${c}` : `${c}_${a}`;
-        edgeCounts.set(uKey, (edgeCounts.get(uKey) ?? 0) + 1);
-        directedTri.set(`${a}_${c}`, t);
-      }
-    }
-
-    interface BoundaryEdge {
-      from: number;
-      to: number;
-      tri: number;
-      used: boolean;
-    }
-    const boundaryEdges: BoundaryEdge[] = [];
-    const outgoing = new Map<number, number[]>();
-
-    for (const [uKey, cnt] of edgeCounts.entries()) {
-      if (cnt !== 1) continue;
-      const sep = uKey.indexOf('_');
-      const a = Number(uKey.slice(0, sep));
-      const c = Number(uKey.slice(sep + 1));
-      let from = a;
-      let to = c;
-      let tri = directedTri.get(`${a}_${c}`);
-      if (tri === undefined) {
-        from = c;
-        to = a;
-        tri = directedTri.get(`${c}_${a}`);
-      }
-      if (tri === undefined) continue;
-      const idx = boundaryEdges.length;
-      boundaryEdges.push({ from, to, tri, used: false });
-      let list = outgoing.get(from);
-      if (!list) {
-        list = [];
-        outgoing.set(from, list);
-      }
-      list.push(idx);
-    }
-
-    if (boundaryEdges.length >= 3) {
-      const holePos: number[] = [];
-      const holeTh: number[] = [];
-      const holeParts: number[] = [];
-      const holeOrig: number[] = [];
-
-      for (let startIdx = 0; startIdx < boundaryEdges.length; startIdx++) {
-        const startEdge = boundaryEdges[startIdx];
-        if (startEdge.used) continue;
-
-        const loopEdges: BoundaryEdge[] = [startEdge];
-        startEdge.used = true;
-        let currVert = startEdge.to;
-        let closed = false;
-        const maxLoop = Math.min(2000, boundaryEdges.length + 1);
-
-        while (loopEdges.length < maxLoop) {
-          if (currVert === startEdge.from) {
-            closed = true;
-            break;
-          }
-          const candList = outgoing.get(currVert);
-          if (!candList) break;
-          let picked: BoundaryEdge | null = null;
-          for (let ci = 0; ci < candList.length; ci++) {
-            const be = boundaryEdges[candList[ci]];
-            if (!be.used) {
-              picked = be;
-              break;
-            }
-          }
-          if (!picked) break;
-          picked.used = true;
-          loopEdges.push(picked);
-          currVert = picked.to;
-        }
-
-        if (!closed || loopEdges.length < 3) continue;
-
-        if (loopEdges.length === 3) {
-          const v0 = loopEdges[0].from;
-          const v1 = loopEdges[1].from;
-          const v2 = loopEdges[2].from;
-          const refTri = loopEdges[0].tri;
-          // Reverse order relative to boundary chain so cap edge opposes each boundary half-edge
-          holePos.push(
-            uPos[v0 * 3], uPos[v0 * 3 + 1], uPos[v0 * 3 + 2],
-            uPos[v2 * 3], uPos[v2 * 3 + 1], uPos[v2 * 3 + 2],
-            uPos[v1 * 3], uPos[v1 * 3 + 1], uPos[v1 * 3 + 2]
-          );
-          holeTh.push(faceToolheads[refTri] ?? 0);
-          if (faceParts) holeParts.push(faceParts[refTri] ?? 0);
-          if (originalToolheads) holeOrig.push(originalToolheads[refTri] ?? 0);
-          filledHoleTriangles++;
-        } else {
-          let cx = 0, cy = 0, cz = 0;
-          for (let li = 0; li < loopEdges.length; li++) {
-            const v = loopEdges[li].from;
-            cx += uPos[v * 3];
-            cy += uPos[v * 3 + 1];
-            cz += uPos[v * 3 + 2];
-          }
-          cx /= loopEdges.length;
-          cy /= loopEdges.length;
-          cz /= loopEdges.length;
-
-          for (let li = 0; li < loopEdges.length; li++) {
-            const be = loopEdges[li];
-            const refTri = be.tri;
-            // Edge runs be.to -> be.from -> centroid so every edge has opposite partner
-            holePos.push(
-              uPos[be.to * 3], uPos[be.to * 3 + 1], uPos[be.to * 3 + 2],
-              uPos[be.from * 3], uPos[be.from * 3 + 1], uPos[be.from * 3 + 2],
-              cx, cy, cz
-            );
-            holeTh.push(faceToolheads[refTri] ?? 0);
-            if (faceParts) holeParts.push(faceParts[refTri] ?? 0);
-            if (originalToolheads) holeOrig.push(originalToolheads[refTri] ?? 0);
-            filledHoleTriangles++;
-          }
-        }
-      }
-
-      if (filledHoleTriangles > 0) {
-        const mergedPos = new Float32Array(positions.length + holePos.length);
-        mergedPos.set(positions);
-        mergedPos.set(holePos, positions.length);
-        positions = mergedPos;
-
-        const mergedTh = new Uint8Array(faceToolheads.length + holeTh.length);
-        mergedTh.set(faceToolheads);
-        mergedTh.set(holeTh, faceToolheads.length);
-        faceToolheads = mergedTh;
-
-        if (faceParts) {
-          const mergedParts = new Uint32Array(faceParts.length + holeParts.length);
-          mergedParts.set(faceParts);
-          mergedParts.set(holeParts, faceParts.length);
-          faceParts = mergedParts;
-        }
-        if (originalToolheads) {
-          const mergedOrig = new Uint8Array(originalToolheads.length + holeOrig.length);
-          mergedOrig.set(originalToolheads);
-          mergedOrig.set(holeOrig, originalToolheads.length);
-          originalToolheads = mergedOrig;
-        }
-        topologyCache.delete(positions);
-      }
-    }
-  }
-
   return {
     repaired: {
       name: mesh.name,
@@ -915,6 +1488,7 @@ export function repairMeshData(mesh: EditableMeshData): {
     removedTinyShells,
     flippedTriangles,
     filledHoleTriangles,
+    splitNonManifoldPinches: splitPinches,
   };
 }
 

@@ -993,22 +993,39 @@ export function App() {
   };
 
   // Mesh Repair & Printability
-  const handleRepairMesh = () => {
+  const handleRepairMesh = async () => {
     const res = repairMeshData(meshData);
-    if (
-      res.removedDegenerate === 0 &&
-      res.removedDuplicates === 0 &&
-      res.removedTinyShells === 0 &&
-      res.flippedTriangles === 0 &&
-      res.filledHoleTriangles === 0
-    ) {
-      showToast('Mesh normals, faces & holes are already clean');
+    const anyChanged =
+      res.removedDegenerate > 0 ||
+      res.removedDuplicates > 0 ||
+      res.removedTinyShells > 0 ||
+      res.flippedTriangles > 0 ||
+      res.filledHoleTriangles > 0 ||
+      res.splitNonManifoldPinches > 0;
+
+    if (!anyChanged) {
+      if (stats.nonManifoldEdges === 0 && stats.invertedNormals === 0) {
+        showToast('Mesh normals, faces & holes are already clean');
+        return;
+      }
+      // Fallback to Manifold WASM watertight rebuild if residual topology issues couldn't be fixed in JS
+      setBooleanBusy(true);
+      try {
+        const cleaned = await manifoldCleanup(res.repaired);
+        commitState(cleaned, 'Repaired mesh via Manifold watertight cleanup');
+      } catch (err) {
+        showToast(`Auto-repair could not fix all edges: ${(err as Error).message}`);
+      } finally {
+        setBooleanBusy(false);
+      }
       return;
     }
+
     const parts: string[] = [];
     if (res.removedDegenerate > 0) parts.push(`${res.removedDegenerate} degen`);
     if (res.removedDuplicates > 0) parts.push(`${res.removedDuplicates} dup`);
     if (res.removedTinyShells > 0) parts.push(`${res.removedTinyShells} tiny shells`);
+    if (res.splitNonManifoldPinches > 0) parts.push(`${res.splitNonManifoldPinches} pinches`);
     if (res.flippedTriangles > 0) parts.push(`${res.flippedTriangles} normals`);
     if (res.filledHoleTriangles > 0) parts.push(`${res.filledHoleTriangles} hole tris capped`);
     commitState(res.repaired, `Repaired mesh (${parts.join(', ')})`);
