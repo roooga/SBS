@@ -1790,6 +1790,16 @@ describe('Manifold WASM Booleans & Extruded Text', () => {
         standby_temperature_delta: '-5',
         retract_length_toolchange: ['2'],
         retraction_length: ['0.8'],
+        solid_infill_filament: '0',
+        sparse_infill_filament: '0',
+        wall_filament: '0',
+        tree_support_wall_count: '-1',
+        raft_first_layer_expansion: '-1',
+        outer_wall_speed: ['200'],
+        support_speed: ['150'],
+        default_ams_type: '-1',
+        ams_nozzle_idx: '0',
+        prime_tower_lift_height: '-1',
         flush_volumes_matrix: ['0', '200'],
         filament_colour: ['#FFFFFF', '#06B6D4', '#F97316', '#475569', '#000000', '#FF00FF'],
         filament_type: ['PLA', 'PETG', 'PLA', 'PLA', 'PLA', 'PLA'],
@@ -1857,6 +1867,17 @@ describe('Manifold WASM Booleans & Extruded Text', () => {
     expect(outProj.change_filament_gcode).toContain('SM_PRINT_PREEXTRUDE_FILAMENT');
     expect(outProj.flush_volumes_matrix).toBeUndefined();
     expect(outProj.nozzle_temperature).toEqual(['220', '245', '215', '215']);
+    // Sanitized Bambu 2.x sentinels, unwrapped scalar speeds, and stripped foreign AMS keys
+    expect(outProj.solid_infill_filament).toBe('1');
+    expect(outProj.sparse_infill_filament).toBe('1');
+    expect(outProj.wall_filament).toBe('1');
+    expect(outProj.tree_support_wall_count).toBe('0');
+    expect(outProj.raft_first_layer_expansion).toBe('2');
+    expect(outProj.outer_wall_speed).toBe('200');
+    expect(outProj.support_speed).toBe('150');
+    expect(outProj.default_ams_type).toBeUndefined();
+    expect(outProj.ams_nozzle_idx).toBeUndefined();
+    expect(outProj.prime_tower_lift_height).toBeUndefined();
   });
 
   it('detects multi-model plates via shells and 3MF object names and isolates all paint tools to the selected model', async () => {

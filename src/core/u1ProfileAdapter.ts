@@ -285,6 +285,315 @@ const NON_PROCESS_DIFF_KEYS = new Set([
   'extruder_clearance_radius',
 ]);
 
+// Verified Snapmaker Orca 2.3.1 scalar process keys allowed in Snapmaker U1 project_settings.config
+const U1_SCALAR_PROCESS_KEYS = new Set([
+  'accel_to_decel_factor',
+  'adaptive_bed_mesh_margin',
+  'align_infill_direction_to_model',
+  'alternate_extra_wall',
+  'bottom_shell_layers',
+  'bottom_shell_thickness',
+  'bottom_solid_infill_flow_ratio',
+  'bottom_surface_density',
+  'bottom_surface_pattern',
+  'bridge_acceleration',
+  'bridge_angle',
+  'bridge_density',
+  'bridge_flow',
+  'bridge_no_support',
+  'bridge_speed',
+  'brim_ears_detection_length',
+  'brim_ears_max_angle',
+  'brim_object_gap',
+  'brim_type',
+  'brim_width',
+  'calib_flowrate_topinfill_special_order',
+  'counterbore_hole_bridging',
+  'default_acceleration',
+  'default_jerk',
+  'default_junction_deviation',
+  'delta_temperature',
+  'detect_narrow_internal_solid_infill',
+  'detect_overhang_wall',
+  'detect_thin_wall',
+  'disable_m73',
+  'dont_filter_internal_bridges',
+  'draft_shield',
+  'elefant_foot_compensation',
+  'elefant_foot_compensation_layers',
+  'enable_change_pressure_when_wiping',
+  'enable_extra_bridge_layer',
+  'enable_overhang_speed',
+  'enable_support',
+  'enforce_support_layers',
+  'ensure_vertical_shell_thickness',
+  'exclude_object',
+  'extra_perimeters_on_overhangs',
+  'extra_solid_infills',
+  'extrusion_rate_smoothing_external_perimeter_only',
+  'fan_kickstart',
+  'fan_speedup_overhangs',
+  'fan_speedup_time',
+  'fill_multiline',
+  'filter_out_gap_fill',
+  'flush_into_infill',
+  'flush_into_objects',
+  'flush_into_support',
+  'flush_multiplier',
+  'fuzzy_skin',
+  'fuzzy_skin_first_layer',
+  'fuzzy_skin_mode',
+  'fuzzy_skin_noise_type',
+  'fuzzy_skin_octaves',
+  'fuzzy_skin_persistence',
+  'fuzzy_skin_point_distance',
+  'fuzzy_skin_scale',
+  'fuzzy_skin_thickness',
+  'gap_fill_target',
+  'gap_infill_speed',
+  'gcode_add_line_number',
+  'gcode_comments',
+  'has_scarf_joint_seam',
+  'high_current_on_filament_swap',
+  'hole_to_polyhole',
+  'hole_to_polyhole_threshold',
+  'hole_to_polyhole_twisted',
+  'independent_support_layer_height',
+  'infill_anchor',
+  'infill_anchor_max',
+  'infill_combination',
+  'infill_combination_max_layer_height',
+  'infill_direction',
+  'infill_jerk',
+  'infill_lock_depth',
+  'infill_overhang_angle',
+  'infill_shift_step',
+  'infill_wall_overlap',
+  'initial_layer_acceleration',
+  'initial_layer_infill_speed',
+  'initial_layer_jerk',
+  'initial_layer_line_width',
+  'initial_layer_min_bead_width',
+  'initial_layer_print_height',
+  'initial_layer_speed',
+  'initial_layer_travel_speed',
+  'inner_wall_acceleration',
+  'inner_wall_jerk',
+  'inner_wall_line_width',
+  'inner_wall_speed',
+  'interface_shells',
+  'interlocking_beam',
+  'interlocking_beam_layer_count',
+  'interlocking_beam_width',
+  'interlocking_boundary_avoidance',
+  'interlocking_depth',
+  'interlocking_orientation',
+  'internal_bridge_angle',
+  'internal_bridge_density',
+  'internal_bridge_flow',
+  'internal_bridge_speed',
+  'internal_solid_infill_acceleration',
+  'internal_solid_infill_line_width',
+  'internal_solid_infill_pattern',
+  'internal_solid_infill_speed',
+  'ironing_angle',
+  'ironing_flow',
+  'ironing_inset',
+  'ironing_pattern',
+  'ironing_spacing',
+  'ironing_speed',
+  'ironing_type',
+  'is_infill_first',
+  'lateral_lattice_angle_1',
+  'lateral_lattice_angle_2',
+  'layer_height',
+  'line_width',
+  'make_overhang_printable',
+  'make_overhang_printable_angle',
+  'make_overhang_printable_hole_size',
+  'manual_filament_change',
+  'max_bridge_length',
+  'max_resonance_avoidance_speed',
+  'max_travel_detour_distance',
+  'max_volumetric_extrusion_rate_slope',
+  'max_volumetric_extrusion_rate_slope_segment_length',
+  'min_bead_width',
+  'min_feature_size',
+  'min_length_factor',
+  'min_resonance_avoidance_speed',
+  'min_skirt_length',
+  'min_width_top_surface',
+  'minimum_sparse_infill_area',
+  'mmu_segmented_region_interlocking_depth',
+  'mmu_segmented_region_max_width',
+  'only_one_wall_first_layer',
+  'only_one_wall_top',
+  'other_layers_print_sequence_nums',
+  'outer_wall_acceleration',
+  'outer_wall_jerk',
+  'outer_wall_line_width',
+  'outer_wall_speed',
+  'overhang_1_4_speed',
+  'overhang_2_4_speed',
+  'overhang_3_4_speed',
+  'overhang_4_4_speed',
+  'overhang_reverse',
+  'overhang_reverse_internal_only',
+  'overhang_reverse_threshold',
+  'pellet_modded_printer',
+  'precise_outer_wall',
+  'precise_z_height',
+  'preferred_orientation',
+  'print_flow_ratio',
+  'print_order',
+  'print_sequence',
+  'raft_contact_distance',
+  'raft_expansion',
+  'raft_first_layer_density',
+  'raft_first_layer_expansion',
+  'raft_layers',
+  'ramming_line_width_ratio',
+  'ramming_pressure_advance_value',
+  'reduce_crossing_wall',
+  'reduce_infill_retraction',
+  'resolution',
+  'resonance_avoidance',
+  'role_based_wipe_speed',
+  'scarf_angle_threshold',
+  'scarf_joint_flow_ratio',
+  'scarf_joint_speed',
+  'scarf_overhang_threshold',
+  'seam_gap',
+  'seam_position',
+  'seam_slope_conditional',
+  'seam_slope_entire_loop',
+  'seam_slope_inner_walls',
+  'seam_slope_min_length',
+  'seam_slope_start_height',
+  'seam_slope_steps',
+  'seam_slope_type',
+  'silent_mode',
+  'single_loop_draft_shield',
+  'skeleton_infill_density',
+  'skeleton_infill_line_width',
+  'skin_infill_density',
+  'skin_infill_depth',
+  'skin_infill_line_width',
+  'skirt_distance',
+  'skirt_height',
+  'skirt_loops',
+  'skirt_speed',
+  'skirt_start_angle',
+  'skirt_type',
+  'slice_closing_radius',
+  'slicing_mode',
+  'slow_down_layers',
+  'slowdown_for_curled_perimeters',
+  'small_area_infill_flow_compensation',
+  'small_perimeter_speed',
+  'small_perimeter_threshold',
+  'solid_infill_direction',
+  'solid_infill_filament',
+  'solid_infill_rotate_template',
+  'sparse_infill_acceleration',
+  'sparse_infill_density',
+  'sparse_infill_filament',
+  'sparse_infill_line_width',
+  'sparse_infill_pattern',
+  'sparse_infill_rotate_template',
+  'sparse_infill_speed',
+  'spiral_finishing_flow_ratio',
+  'spiral_mode',
+  'spiral_mode_max_xy_smoothing',
+  'spiral_mode_smooth',
+  'spiral_starting_flow_ratio',
+  'staggered_inner_seams',
+  'support_angle',
+  'support_base_pattern',
+  'support_base_pattern_spacing',
+  'support_bottom_interface_spacing',
+  'support_bottom_z_distance',
+  'support_critical_regions_only',
+  'support_expansion',
+  'support_filament',
+  'support_interface_bottom_layers',
+  'support_interface_filament',
+  'support_interface_loop_pattern',
+  'support_interface_not_for_body',
+  'support_interface_pattern',
+  'support_interface_spacing',
+  'support_interface_speed',
+  'support_interface_top_layers',
+  'support_ironing',
+  'support_ironing_flow',
+  'support_ironing_pattern',
+  'support_ironing_spacing',
+  'support_line_width',
+  'support_multi_bed_types',
+  'support_object_first_layer_gap',
+  'support_object_xy_distance',
+  'support_on_build_plate_only',
+  'support_remove_small_overhang',
+  'support_speed',
+  'support_style',
+  'support_threshold_angle',
+  'support_threshold_overlap',
+  'support_top_z_distance',
+  'support_type',
+  'symmetric_infill_y_axis',
+  'thick_bridges',
+  'thick_internal_bridges',
+  'time_cost',
+  'timelapse_type',
+  'top_bottom_infill_wall_overlap',
+  'top_shell_layers',
+  'top_shell_thickness',
+  'top_solid_infill_flow_ratio',
+  'top_surface_acceleration',
+  'top_surface_density',
+  'top_surface_jerk',
+  'top_surface_line_width',
+  'top_surface_pattern',
+  'top_surface_speed',
+  'travel_acceleration',
+  'travel_jerk',
+  'travel_speed',
+  'travel_speed_z',
+  'tree_support_adaptive_layer_height',
+  'tree_support_angle_slow',
+  'tree_support_auto_brim',
+  'tree_support_branch_angle',
+  'tree_support_branch_angle_organic',
+  'tree_support_branch_diameter',
+  'tree_support_branch_diameter_angle',
+  'tree_support_branch_diameter_organic',
+  'tree_support_branch_distance',
+  'tree_support_branch_distance_organic',
+  'tree_support_brim_width',
+  'tree_support_tip_diameter',
+  'tree_support_top_rate',
+  'tree_support_wall_count',
+  'use_firmware_retraction',
+  'use_relative_e_distances',
+  'wall_direction',
+  'wall_distribution_count',
+  'wall_filament',
+  'wall_generator',
+  'wall_loops',
+  'wall_sequence',
+  'wall_transition_angle',
+  'wall_transition_filter_deviation',
+  'wall_transition_length',
+  'wipe_before_external_loop',
+  'wipe_on_loops',
+  'wipe_speed',
+  'wipe_tower_no_sparse_layers',
+  'wipe_tower_rotation_angle',
+  'xy_contour_compensation',
+  'xy_hole_compensation',
+  'z_offset',
+]);
+
 // Verified Snapmaker U1 (0.4 nozzle) Klipper G-code & hardware constants (from Tiger+0.16-U1.3mf)
 const U1_MACHINE_START_GCODE = `;===== date: 20260128 =====================
 
@@ -500,6 +809,54 @@ function resizeArrayTo4(arr: unknown, fallback: string): string[] {
   return clean.slice(0, 4);
 }
 
+function unwrapScalarProcessValue(val: unknown): string | null {
+  const raw = Array.isArray(val) ? val[0] : val;
+  if (raw === undefined || raw === null) return null;
+  return String(raw);
+}
+
+function sanitizeU1ProcessValue(key: string, valStr: string): string {
+  const num = Number(valStr);
+  switch (key) {
+    // Filament selector keys in Snapmaker Orca require 1-based extruder indices [1, 2147483647]
+    case 'solid_infill_filament':
+    case 'sparse_infill_filament':
+    case 'wall_filament': {
+      if (!Number.isFinite(num) || num < 1) return '1';
+      return String(Math.floor(num));
+    }
+    case 'support_filament':
+    case 'support_interface_filament': {
+      if (!Number.isFinite(num) || num < 0) return '0';
+      return String(Math.floor(num));
+    }
+    // Snapmaker Orca requires tree_support_wall_count in [0, 2] (-1 is Bambu 2.x "Auto")
+    case 'tree_support_wall_count': {
+      if (!Number.isFinite(num) || num < 0) return '0';
+      return String(Math.min(2, Math.floor(num)));
+    }
+    case 'raft_first_layer_expansion': {
+      if (!Number.isFinite(num) || num < 0) return '2';
+      return valStr;
+    }
+    case 'support_threshold_angle': {
+      if (!Number.isFinite(num) || num < 0) return '25';
+      return String(Math.min(89, num));
+    }
+    case 'brim_width':
+    case 'flush_multiplier': {
+      if (!Number.isFinite(num) || num < 0) return '0';
+      return valStr;
+    }
+    case 'skirt_loops': {
+      if (!Number.isFinite(num) || num < 0) return '0';
+      return String(Math.floor(num));
+    }
+    default:
+      return valStr;
+  }
+}
+
 /**
  * Translates legacy PrusaSlicer `Metadata/Slic3r_PE.config` (`key = value`) settings
  * into OrcaSlicer / Snapmaker Orca JSON keys when `project_settings.config` is absent.
@@ -608,15 +965,21 @@ export function adaptPrintSettingsForSnapmakerU1(
 
   const isNativeU1Source = Boolean(rawPrinter && /snapmaker\s*u1/i.test(rawPrinter));
 
-  // 1. Copy safe creator process / quality settings while stripping foreign machine hardware keys
+  // 1. Copy validated Snapmaker Orca process settings (converting Bambu 2.x 1-element arrays & clamping sentinel values)
   const adapted: Record<string, unknown> = {};
   const processOverrideKeys = new Set<string>();
 
   for (const [key, value] of Object.entries(raw)) {
     if (FOREIGN_MACHINE_KEYS.has(key) || NON_PROCESS_DIFF_KEYS.has(key)) continue;
     if (PER_EXTRUDER_ARRAY_KEYS.has(key)) continue;
-    if (value === undefined || value === null) continue;
-    adapted[key] = value;
+    if (!isNativeU1Source && !U1_SCALAR_PROCESS_KEYS.has(key)) continue;
+    const unwrapped = unwrapScalarProcessValue(value);
+    if (unwrapped === null) continue;
+    const sanitized = sanitizeU1ProcessValue(key, unwrapped);
+    if (sanitized !== unwrapped) {
+      adaptations.push(`Clamped ${key}: ${unwrapped} → ${sanitized} for Snapmaker U1`);
+    }
+    adapted[key] = sanitized;
     processOverrideKeys.add(key);
   }
 
@@ -870,6 +1233,12 @@ export function adaptPrintSettingsForSnapmakerU1(
   adapted.filament_density = resizeArrayTo4(raw.filament_density, '1.27');
   adapted.filament_is_support = resizeArrayTo4(raw.filament_is_support, '0');
   adapted.filament_soluble = resizeArrayTo4(raw.filament_soluble, '0');
+  adapted.filament_long_retractions_when_cut = isNativeU1Source && Array.isArray(raw.filament_long_retractions_when_cut)
+    ? resizeArrayTo4(raw.filament_long_retractions_when_cut, 'nil')
+    : ['nil', 'nil', 'nil', 'nil'];
+  adapted.filament_retraction_distances_when_cut = isNativeU1Source && Array.isArray(raw.filament_retraction_distances_when_cut)
+    ? resizeArrayTo4(raw.filament_retraction_distances_when_cut, 'nil')
+    : ['nil', 'nil', 'nil', 'nil'];
   adapted.max_layer_height = ['0.32', '0.32', '0.32', '0.32'];
   adapted.min_layer_height = ['0.08', '0.08', '0.08', '0.08'];
   adapted.retract_lift_below = ['269', '269', '269', '269'];
@@ -891,7 +1260,7 @@ export function adaptPrintSettingsForSnapmakerU1(
   const cleanObjectOverrides: Record<string, string> = {};
   for (const [k, v] of Object.entries(objOverridesIn)) {
     if (!isAllowedObjectOverrideKey(k)) continue;
-    cleanObjectOverrides[k] = v;
+    cleanObjectOverrides[k] = sanitizeU1ProcessValue(k, v);
   }
 
   // Track preserved process overrides in different_settings_to_system[0] so Snorca retains them
