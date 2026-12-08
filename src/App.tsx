@@ -16,7 +16,6 @@ import {
   PaintBucket,
   Pencil,
   Redo2,
-  Scissors,
   Shuffle,
   Sparkles,
   Trash2,
@@ -1031,18 +1030,6 @@ export function App() {
     commitState(res.repaired, `Repaired mesh (${parts.join(', ')})`);
   };
 
-  const handleManifoldCleanup = async () => {
-    setBooleanBusy(true);
-    try {
-      const cleaned = await manifoldCleanup(meshData);
-      commitState(cleaned, 'Manifold WASM watertight cleanup complete');
-    } catch (err) {
-      showToast(`Manifold cleanup error: ${(err as Error).message}`);
-    } finally {
-      setBooleanBusy(false);
-    }
-  };
-
   const handleRotateAxis = (axis: 'x' | 'y' | 'z', degrees: number) => {
     if (!Number.isFinite(degrees) || Math.abs(degrees) < 1e-4) return;
     const rotated = rotateMeshAxis(
@@ -1225,7 +1212,7 @@ export function App() {
         <div className="brand-block">
           <div className="brand-logo">U1</div>
           <div>
-            <div className="brand-title">Snapmaker Buddy Shader (SBS)</div>
+            <div className="brand-title">Snapmaker Buddy Shader (SBS) v 1.0.0</div>
             <div className="brand-sub">
               270×270×270 mm • 4-Toolhead Multi-Material Editor
             </div>
@@ -2843,16 +2830,13 @@ export function App() {
             </div>
 
             <div className="bool-btn-row mt-2">
-              <button type="button" className="mini-btn" onClick={handleRepairMesh}>
-                Auto-Repair Mesh
-              </button>
               <button
                 type="button"
                 disabled={booleanBusy}
-                className="mini-btn accent"
-                onClick={handleManifoldCleanup}
+                className="mini-btn"
+                onClick={handleRepairMesh}
               >
-                <Scissors className="w-3 h-3 inline mr-1" /> Manifold Remesh
+                Auto-Repair Mesh
               </button>
             </div>
           </section>

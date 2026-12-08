@@ -3,6 +3,7 @@ import JSZip from 'jszip';
 import { SLICER_PAINT_COLOR_CODES, SNAPMAKER_U1 } from '../constants/snapmakerU1';
 import { EditableMeshData, ToolheadId, ToolheadSlot } from '../types/studio';
 import { centerAndDropToPlate, getTriangleCount, weldVerticesFlat } from './meshUtils';
+import { runManifoldBoolean } from './manifoldKernel';
 import {
   adaptPrintSettingsForSnapmakerU1,
   Imported3MFPrintSettings,
@@ -282,7 +283,7 @@ ${objectOverridesXml ? `${objectOverridesXml}\n` : ''}    <part id="1" subtype="
 `;
 
   const includeProjectSettings = options.includeProjectSettings !== false;
-  const projectSettingsJson = JSON.stringify(adaptedSettings.projectSettings, null, 2);
+  const projectSettingsJson = JSON.stringify(adaptedSettings.projectSettings, null, 4);
 
   const slic3rModelConfig = `<?xml version="1.0" encoding="UTF-8"?>
 <objects>
@@ -900,6 +901,37 @@ async function parseModelXmlDocument(xml: string, normalizedPath: string): Promi
   };
 }
 
+const NON_SOLID_PART_SUBTYPES = new Set([
+  'modifier_part',
+  'support_blocker',
+  'support_enforcer',
+  'parameter_modifier',
+]);
+
+async function applyNegativeSubtractions(
+  posMesh: EditableMeshData,
+  negPositions: Float32Array,
+  negToolheads: Uint8Array
+): Promise<EditableMeshData> {
+  if (negPositions.length < 9 || posMesh.positions.length < 9) {
+    return posMesh;
+  }
+  const negMesh: EditableMeshData = {
+    name: `${posMesh.name}_negative`,
+    positions: negPositions,
+    faceToolheads: negToolheads,
+  };
+  try {
+    const subtracted = await runManifoldBoolean(posMesh, negMesh, 'subtract', posMesh.name);
+    if (subtracted.positions.length >= 9) {
+      return subtracted;
+    }
+  } catch (err) {
+    console.warn('3MF negative_part subtraction failed; keeping positive geometry:', err);
+  }
+  return posMesh;
+}
+
 export interface Parsed3MFPlate {
   id: string;
   name: string;
@@ -996,7 +1028,8 @@ export async function parse3MF(
   const projectSettingsFile = zipByNormPath.get('metadata/project_settings.config');
   if (projectSettingsFile) {
     try {
-      const json = JSON.parse(await projectSettingsFile.async('string'));
+      const jsonText = (await projectSettingsFile.async('string')).replace(/^\uFEFF/, '');
+      const json = JSON.parse(jsonText);
       if (json && typeof json === 'object' && !Array.isArray(json)) {
         rawProjectSettings = json as Record<string, unknown>;
         if (Array.isArray(json.filament_colour)) {
@@ -1031,6 +1064,29 @@ export async function parse3MF(
     }
   }
 
+  // Fallback to Metadata/slice_info.config <filament color="..." type="..."/> if colors/types were absent
+  if (extractedColors.length === 0 || extractedFilaments.length === 0) {
+    const sliceInfoFile = zipByNormPath.get('metadata/slice_info.config');
+    if (sliceInfoFile) {
+      try {
+        const sliceXml = await sliceInfoFile.async('string');
+        const filRegex = /<filament\b([^>]*)\/?>/gi;
+        let fm: RegExpExecArray | null;
+        while ((fm = filRegex.exec(sliceXml)) !== null) {
+          const fa = parseAttributes(fm[1]);
+          if (extractedColors.length < 4 && fa.color && fa.color.startsWith('#')) {
+            extractedColors.push(fa.color.slice(0, 7));
+          }
+          if (extractedFilaments.length < 4 && fa.type && fa.type.trim()) {
+            extractedFilaments.push(fa.type.trim().toUpperCase());
+          }
+        }
+      } catch {
+        // Ignore unreadable slice_info
+      }
+    }
+  }
+
   // Map object/part IDs -> 0-based toolhead, part/object transform matrices, and <plate> layouts
   interface ConfigPlateDef {
     platerId: string;
@@ -1041,6 +1097,9 @@ export async function parse3MF(
   const partExtruderMap = new Map<string, ToolheadId>();
   const partNameMap = new Map<string, string>();
   const scopedPartNameMap = new Map<string, string>();
+  const partSubtypeMap = new Map<string, string>();
+  const conflictingSubtypePartIds = new Set<string>();
+  const scopedPartSubtypeMap = new Map<string, string>();
   const partMatrixMap = new Map<string, THREE.Matrix4>();
   const scopedPartMatrixMap = new Map<string, THREE.Matrix4>();
   const singleLeafMatrixByObjId = new Map<string, THREE.Matrix4>();
@@ -1104,6 +1163,21 @@ export async function parse3MF(
         for (const [mk, mv] of Object.entries(pMeta)) {
           if (isAllowedObjectOverrideKey(mk) && mv !== '' && !(mk in extractedObjectOverrides)) {
             extractedObjectOverrides[mk] = mv;
+          }
+        }
+        const rawSubtype = (pa.subtype ?? pMeta.subtype)?.trim().toLowerCase();
+        if (pa.id && rawSubtype) {
+          if (objId) {
+            scopedPartSubtypeMap.set(`${objId}:${pa.id}`, rawSubtype);
+          }
+          if (!conflictingSubtypePartIds.has(pa.id)) {
+            const existing = partSubtypeMap.get(pa.id);
+            if (existing && existing !== rawSubtype) {
+              partSubtypeMap.delete(pa.id);
+              conflictingSubtypePartIds.add(pa.id);
+            } else {
+              partSubtypeMap.set(pa.id, rawSubtype);
+            }
           }
         }
         if (pa.id && pMeta.extruder) {
@@ -1220,9 +1294,19 @@ export async function parse3MF(
     depth: number = 0,
     componentTransformApplied: boolean = false,
     partNamesOut?: Record<number, string>,
-    inheritedName?: string
+    inheritedName?: string,
+    negPosOut?: Float32Builder,
+    negThOut?: Uint8Builder,
+    inheritedSubtype?: string
   ) => {
     if (depth > 16) return;
+
+    const effectiveSubtype =
+      inheritedSubtype ?? partSubtypeMap.get(obj.id) ?? 'normal_part';
+    if (NON_SOLID_PART_SUBTYPES.has(effectiveSubtype)) {
+      return;
+    }
+    const isNegative = effectiveSubtype === 'negative_part';
 
     const objToolhead: ToolheadId =
       partExtruderMap.get(obj.id) ??
@@ -1231,10 +1315,10 @@ export async function parse3MF(
         : inheritedToolhead);
 
     const triCount = Math.floor(obj.triVerts.length / 3);
-    if (triCount > 0 && obj.vertices.length >= 9) {
-      const partId = nextPartIdRef.value++;
+    if (triCount > 0 && obj.vertices.length >= 9 && (!isNegative || negPosOut)) {
+      const partId = isNegative ? 0 : nextPartIdRef.value++;
       const resolvedName = (inheritedName ?? partNameMap.get(obj.id) ?? obj.name)?.trim();
-      if (partNamesOut && resolvedName) {
+      if (!isNegative && partNamesOut && resolvedName) {
         partNamesOut[partId] = resolvedName;
       }
       let leafMatrix = worldMatrix;
@@ -1252,6 +1336,9 @@ export async function parse3MF(
       const m1 = e[1], m5 = e[5], m9 = e[9], m13 = e[13];
       const m2 = e[2], m6 = e[6], m10 = e[10], m14 = e[14];
       const flipWinding = leafMatrix.determinant() < -1e-9;
+
+      const targetPos = isNegative ? negPosOut! : posOut;
+      const negFallbackTh = inheritedToolhead;
 
       for (let t = 0; t < triCount; t++) {
         const base = t * 3;
@@ -1276,14 +1363,18 @@ export async function parse3MF(
         const cz = m2 * x3 + m6 * y3 + m10 * z3 + m14;
 
         if (flipWinding) {
-          posOut.push9(ax, ay, az, cx, cy, cz, bx, by, bz);
+          targetPos.push9(ax, ay, az, cx, cy, cz, bx, by, bz);
         } else {
-          posOut.push9(ax, ay, az, bx, by, bz, cx, cy, cz);
+          targetPos.push9(ax, ay, az, bx, by, bz, cx, cy, cz);
         }
 
         const rawTh = tth[t];
-        thOut.push(rawTh <= 3 ? rawTh : objToolhead);
-        partOut.push(partId);
+        if (isNegative) {
+          negThOut?.push(rawTh <= 3 ? rawTh : negFallbackTh);
+        } else {
+          thOut.push(rawTh <= 3 ? rawTh : objToolhead);
+          partOut.push(partId);
+        }
       }
     }
 
@@ -1291,6 +1382,13 @@ export async function parse3MF(
       const targetDoc = comp.path ? modelDocs.get(comp.path) ?? doc : doc;
       const targetObj = targetDoc.objects.get(comp.objectId);
       if (!targetObj) continue;
+      const compSubtype =
+        scopedPartSubtypeMap.get(`${obj.id}:${comp.objectId}`) ??
+        partSubtypeMap.get(comp.objectId) ??
+        (effectiveSubtype !== 'normal_part' ? effectiveSubtype : undefined);
+      if (compSubtype && NON_SOLID_PART_SUBTYPES.has(compSubtype)) {
+        continue;
+      }
       let compTransform = comp.transform;
       let applied = !isIdentityMatrix(compTransform);
       if (!applied) {
@@ -1322,7 +1420,10 @@ export async function parse3MF(
         depth + 1,
         applied,
         partNamesOut,
-        compName
+        compName,
+        negPosOut,
+        negThOut,
+        compSubtype
       );
     }
   };
@@ -1358,6 +1459,8 @@ export async function parse3MF(
       const pPos = new Float32Builder(4096);
       const pTh = new Uint8Builder(1024);
       const pParts = new Uint32Builder(1024);
+      const pNegPos = new Float32Builder(512);
+      const pNegTh = new Uint8Builder(256);
       const pPartNames: Record<number, string> = {};
       const nextPartIdRef = { value: 1 };
       cp.instances.forEach((inst, idx) => {
@@ -1378,27 +1481,33 @@ export async function parse3MF(
             nextPartIdRef,
             0,
             false,
-            pPartNames
+            pPartNames,
+            undefined,
+            pNegPos,
+            pNegTh
           );
         }
       });
 
       if (pPos.length >= 9) {
-        const plateMesh = centerAndDropToPlate(
-          {
-            name: `${fallbackName} - ${cp.platerName}`,
-            positions: pPos.toArray(),
-            faceToolheads: pTh.toArray(),
-            faceParts: pParts.toArray(),
-            facePartNames: Object.keys(pPartNames).length > 0 ? pPartNames : undefined,
-          },
-          true
+        const rawPlateMesh: EditableMeshData = {
+          name: `${fallbackName} - ${cp.platerName}`,
+          positions: pPos.toArray(),
+          faceToolheads: pTh.toArray(),
+          faceParts: pParts.toArray(),
+          facePartNames: Object.keys(pPartNames).length > 0 ? pPartNames : undefined,
+        };
+        const carvedPlateMesh = await applyNegativeSubtractions(
+          rawPlateMesh,
+          pNegPos.toArray(),
+          pNegTh.toArray()
         );
+        const plateMesh = centerAndDropToPlate(carvedPlateMesh, true);
         plates.push({
           id: cp.platerId,
           name: cp.platerName,
           mesh: plateMesh,
-          triangleCount: Math.floor(pPos.length / 9),
+          triangleCount: Math.floor(plateMesh.positions.length / 9),
           thumbnailDataUrl: await loadPlateThumb(cp.platerId),
         });
       }
@@ -1412,6 +1521,8 @@ export async function parse3MF(
       pos: Float32Array;
       th: Uint8Array;
       parts: Uint32Array;
+      negPos: Float32Array;
+      negTh: Uint8Array;
       partNames: Record<number, string>;
     }> = [];
     const nextPartIdRef = { value: 1 };
@@ -1423,6 +1534,8 @@ export async function parse3MF(
       const iPos = new Float32Builder(1024);
       const iTh = new Uint8Builder(512);
       const iParts = new Uint32Builder(512);
+      const iNegPos = new Float32Builder(256);
+      const iNegTh = new Uint8Builder(128);
       const iPartNames: Record<number, string> = {};
       emitObjectIntoBuffers(
         targetDoc,
@@ -1435,7 +1548,10 @@ export async function parse3MF(
         nextPartIdRef,
         0,
         false,
-        iPartNames
+        iPartNames,
+        undefined,
+        iNegPos,
+        iNegTh
       );
       if (iPos.length < 9) return;
 
@@ -1456,6 +1572,8 @@ export async function parse3MF(
         pos: arr,
         th: iTh.toArray(),
         parts: iParts.toArray(),
+        negPos: iNegPos.toArray(),
+        negTh: iNegTh.toArray(),
         partNames: iPartNames,
       });
     });
@@ -1466,6 +1584,8 @@ export async function parse3MF(
         pos: Float32Builder;
         th: Uint8Builder;
         parts: Uint32Builder;
+        negPos: Float32Builder;
+        negTh: Uint8Builder;
         partNames: Record<number, string>;
       }
     >();
@@ -1476,6 +1596,8 @@ export async function parse3MF(
           pos: new Float32Builder(4096),
           th: new Uint8Builder(1024),
           parts: new Uint32Builder(1024),
+          negPos: new Float32Builder(512),
+          negTh: new Uint8Builder(256),
           partNames: {},
         };
         tileGroups.set(chunk.tileKey, grp);
@@ -1483,6 +1605,8 @@ export async function parse3MF(
       grp.pos.append(chunk.pos);
       grp.th.append(chunk.th);
       grp.parts.append(chunk.parts);
+      if (chunk.negPos.length > 0) grp.negPos.append(chunk.negPos);
+      if (chunk.negTh.length > 0) grp.negTh.append(chunk.negTh);
       Object.assign(grp.partNames, chunk.partNames);
     }
 
@@ -1490,22 +1614,25 @@ export async function parse3MF(
       let idx = 1;
       for (const grp of tileGroups.values()) {
         const plateName = `Plate ${idx}`;
-        const plateMesh = centerAndDropToPlate(
-          {
-            name: `${fallbackName} - ${plateName}`,
-            positions: grp.pos.toArray(),
-            faceToolheads: grp.th.toArray(),
-            faceParts: grp.parts.toArray(),
-            facePartNames:
-              Object.keys(grp.partNames).length > 0 ? grp.partNames : undefined,
-          },
-          true
+        const rawPlateMesh: EditableMeshData = {
+          name: `${fallbackName} - ${plateName}`,
+          positions: grp.pos.toArray(),
+          faceToolheads: grp.th.toArray(),
+          faceParts: grp.parts.toArray(),
+          facePartNames:
+            Object.keys(grp.partNames).length > 0 ? grp.partNames : undefined,
+        };
+        const carvedPlateMesh = await applyNegativeSubtractions(
+          rawPlateMesh,
+          grp.negPos.toArray(),
+          grp.negTh.toArray()
         );
+        const plateMesh = centerAndDropToPlate(carvedPlateMesh, true);
         plates.push({
           id: String(idx),
           name: plateName,
           mesh: plateMesh,
-          triangleCount: Math.floor(grp.pos.length / 9),
+          triangleCount: Math.floor(plateMesh.positions.length / 9),
           thumbnailDataUrl: await loadPlateThumb(String(idx)),
         });
         idx++;
@@ -1518,6 +1645,8 @@ export async function parse3MF(
     const allPositions = new Float32Builder(4096);
     const allToolheads = new Uint8Builder(1024);
     const allParts = new Uint32Builder(1024);
+    const allNegPositions = new Float32Builder(512);
+    const allNegToolheads = new Uint8Builder(256);
     const allPartNames: Record<number, string> = {};
     const nextPartIdRef = { value: 1 };
 
@@ -1537,7 +1666,10 @@ export async function parse3MF(
             nextPartIdRef,
             0,
             false,
-            allPartNames
+            allPartNames,
+            undefined,
+            allNegPositions,
+            allNegToolheads
           );
         }
       });
@@ -1561,7 +1693,10 @@ export async function parse3MF(
               nextPartIdRef,
               0,
               false,
-              allPartNames
+              allPartNames,
+              undefined,
+              allNegPositions,
+              allNegToolheads
             );
             idx++;
           }
@@ -1573,23 +1708,26 @@ export async function parse3MF(
       throw new Error('No triangle mesh geometry found inside this .3mf file.');
     }
 
-    const mesh = centerAndDropToPlate(
-      {
-        name: fallbackName,
-        positions: allPositions.toArray(),
-        faceToolheads: allToolheads.toArray(),
-        faceParts: allParts.toArray(),
-        facePartNames:
-          Object.keys(allPartNames).length > 0 ? allPartNames : undefined,
-      },
-      true
+    const rawMesh: EditableMeshData = {
+      name: fallbackName,
+      positions: allPositions.toArray(),
+      faceToolheads: allToolheads.toArray(),
+      faceParts: allParts.toArray(),
+      facePartNames:
+        Object.keys(allPartNames).length > 0 ? allPartNames : undefined,
+    };
+    const carvedMesh = await applyNegativeSubtractions(
+      rawMesh,
+      allNegPositions.toArray(),
+      allNegToolheads.toArray()
     );
+    const mesh = centerAndDropToPlate(carvedMesh, true);
 
     plates.push({
       id: configPlates[0]?.platerId ?? '1',
       name: configPlates[0]?.platerName ?? 'Plate 1',
       mesh,
-      triangleCount: Math.floor(allPositions.length / 9),
+      triangleCount: Math.floor(mesh.positions.length / 9),
       thumbnailDataUrl: await loadPlateThumb(configPlates[0]?.platerId ?? '1'),
     });
   }

@@ -53,6 +53,7 @@ import {
 } from '../stlIO';
 import { createExtrudedTextMesh } from '../textEmboss';
 import { export3MF, parse3MF } from '../threemfIO';
+import { adaptPrintSettingsForSnapmakerU1 } from '../u1ProfileAdapter';
 import { greedyMeshVoxels, voxelKey } from '../voxelEngine';
 import {
   applyPrintableTexturePaint,
@@ -1879,7 +1880,7 @@ describe('Manifold WASM Booleans & Extruded Text', () => {
     expect(outProj.machine_start_gcode).toContain('PRINT_START');
     expect(outProj.machine_start_gcode).not.toContain('Bambu cutter');
     expect(outProj.change_filament_gcode).toContain('SM_PRINT_PREEXTRUDE_FILAMENT');
-    expect(outProj.flush_volumes_matrix).toBeUndefined();
+    expect(outProj.flush_volumes_matrix).toEqual(['0', '230', '748', '586']);
     expect(outProj.nozzle_temperature).toEqual(['220', '245', '215', '215']);
     // Sanitized Bambu 2.x sentinels, unwrapped scalar speeds, and stripped foreign AMS keys
     expect(outProj.solid_infill_filament).toBe('1');
@@ -1893,7 +1894,8 @@ describe('Manifold WASM Booleans & Extruded Text', () => {
     expect(outProj.default_acceleration).toBe('10000');
     expect(outProj.inner_wall_acceleration).toBe('10000');
     expect(outProj.travel_jerk).toBe('12');
-    expect(outProj.wipe_speed).toBe('50');
+    expect(outProj.wipe_speed).toBe('80%');
+    expect(outProj.prime_volume).toBe('36');
     expect(outProj.role_based_wipe_speed).toBe('1');
     expect(outProj.bridge_acceleration).toBe('50%');
     expect(outProj.internal_solid_infill_acceleration).toBe('100%');
@@ -1942,6 +1944,39 @@ describe('Manifold WASM Booleans & Extruded Text', () => {
     expect(reOutProj.vertical_shell_speed).toBeUndefined();
     expect(reOutProj.filament_bridge_speed).toEqual(['25', '25', '25', '25']);
     expect(reOutProj.fan_min_speed).toEqual(['100', '100', '100', '100']);
+
+    // Verify extension-aligned rules: tree+adaptive layer -> tree_hybrid, 2*N filament arrays, selective diff merge
+    const extAdapt = adaptPrintSettingsForSnapmakerU1(
+      {
+        rawProjectSettings: {
+          printer_model: 'Bambu Lab A1 mini',
+          print_settings_id: '0.20mm Standard @BBL A1M',
+          layer_height: '0.2',
+          adaptive_layer_height: '1',
+          enable_support: '1',
+          support_type: 'tree(auto)',
+          support_style: 'organic',
+          default_acceleration: ['6000'], // NOT in different_settings_to_system -> must remain U1's 10000
+          different_settings_to_system: ['wall_loops;enable_support;support_type'],
+          wall_loops: '3',
+          nozzle_temperature: ['225', '220', '235', '220', '210', '220', '218', '220'], // Bambu 2*N paired format
+        },
+      },
+      DEFAULT_TOOLHEADS
+    );
+    expect(extAdapt.projectSettings.print_settings_id).toBe('0.20 Standard @Snapmaker U1 (0.4 nozzle)');
+    expect(extAdapt.projectSettings.default_acceleration).toBe('10000');
+    expect(extAdapt.projectSettings.wipe_speed).toBe('50');
+    expect(extAdapt.projectSettings.wall_loops).toBe('3');
+    expect(extAdapt.projectSettings.support_style).toBe('tree_hybrid');
+    expect(extAdapt.projectSettings.different_settings_to_system).toHaveLength(6);
+    expect((extAdapt.projectSettings.different_settings_to_system as string[])[0]).toContain('support_style');
+    expect(extAdapt.projectSettings.nozzle_temperature).toEqual(['225', '235', '210', '218']);
+    expect(extAdapt.projectSettings.filament_adaptive_volumetric_speed).toEqual(['0', '0', '0', '0']);
+    expect(extAdapt.projectSettings.filament_flush_temp).toEqual(['0', '0', '0', '0']);
+    expect(extAdapt.projectSettings.best_object_pos).toBe('0.5,0.5');
+    expect(extAdapt.projectSettings.bbl_calib_mark_logo).toBe('1');
+    expect(extAdapt.projectSettings.host_type).toBe('octoprint');
   });
 
   it('detects multi-model plates via shells and 3MF object names and isolates all paint tools to the selected model', async () => {
@@ -2838,5 +2873,123 @@ describe('Smart Fill By Angle Cursor Area Selection', () => {
     const afterPinch = computeMeshStats(fixedPinch.repaired);
     expect(afterPinch.nonManifoldEdges).toBe(0);
     expect(afterPinch.invertedNormals).toBe(0);
+  });
+
+  it('parse3MF carves negative_part volumes as grooves and ignores non-solid modifier volumes', async () => {
+    const buildBoxObjectXml = (
+      id: number,
+      minX: number,
+      minY: number,
+      minZ: number,
+      maxX: number,
+      maxY: number,
+      maxZ: number
+    ) => {
+      const verts = [
+        [minX, minY, minZ],
+        [maxX, minY, minZ],
+        [maxX, maxY, minZ],
+        [minX, maxY, minZ],
+        [minX, minY, maxZ],
+        [maxX, minY, maxZ],
+        [maxX, maxY, maxZ],
+        [minX, maxY, maxZ],
+      ]
+        .map(([x, y, z]) => `<vertex x="${x}" y="${y}" z="${z}" />`)
+        .join('');
+      const tris = [
+        [0, 2, 1], [0, 3, 2], // bottom (-Z)
+        [4, 5, 6], [4, 6, 7], // top (+Z)
+        [0, 1, 5], [0, 5, 4], // front (-Y)
+        [2, 3, 7], [2, 7, 6], // back (+Y)
+        [1, 2, 6], [1, 6, 5], // right (+X)
+        [3, 0, 4], [3, 4, 7], // left (-X)
+      ]
+        .map(([v1, v2, v3]) => `<triangle v1="${v1}" v2="${v2}" v3="${v3}" />`)
+        .join('');
+      return `<object id="${id}" type="model"><mesh><vertices>${verts}</vertices><triangles>${tris}</triangles></mesh></object>`;
+    };
+
+    const zip = new JSZip();
+    zip.file(
+      '3D/Objects/object_1.model',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+    ${buildBoxObjectXml(1, -10, -10, 0, 10, 10, 20)}
+    ${buildBoxObjectXml(2, -5, -5, 16, 5, 5, 22)}
+    ${buildBoxObjectXml(4, -5, -5, 30, 5, 5, 40)}
+  </resources>
+  <build/>
+</model>`
+    );
+    zip.file(
+      '3D/3dmodel.model',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">
+  <resources>
+    <object id="3" type="model">
+      <components>
+        <component p:path="/3D/Objects/object_1.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0" />
+        <component p:path="/3D/Objects/object_1.model" objectid="2" transform="1 0 0 0 1 0 0 0 1 0 0 0" />
+        <component p:path="/3D/Objects/object_1.model" objectid="4" transform="1 0 0 0 1 0 0 0 1 0 0 0" />
+      </components>
+    </object>
+  </resources>
+  <build>
+    <item objectid="3" transform="1 0 0 0 1 0 0 0 1 0 0 0" />
+  </build>
+</model>`
+    );
+    zip.file(
+      'Metadata/model_settings.config',
+      `<?xml version="1.0" encoding="UTF-8"?>
+<config>
+  <object id="3">
+    <metadata key="name" value="GroovedCube"/>
+    <metadata key="extruder" value="2"/>
+    <part id="1" subtype="normal_part">
+      <metadata key="name" value="Base"/>
+    </part>
+    <part id="2" subtype="negative_part">
+      <metadata key="name" value="GrooveCutter"/>
+      <metadata key="extruder" value="0"/>
+    </part>
+    <part id="4" subtype="support_blocker">
+      <metadata key="name" value="SupportBlocker"/>
+    </part>
+  </object>
+</config>`
+    );
+
+    const buf = await zip.generateAsync({ type: 'arraybuffer' });
+    const parsed = await parse3MF(buf, 'GrooveTest');
+
+    const stats = computeMeshStats(parsed.mesh);
+    // Top face stays at Z=20 (neither the Z=22 negative cutter cap nor Z=40 support_blocker protrudes)
+    expect(stats.boundsMax[2]).toBeCloseTo(20, 3);
+    expect(stats.boundsMin[2]).toBeCloseTo(0, 3);
+    expect(stats.triangleCount).toBeGreaterThan(12);
+    expect(stats.nonManifoldEdges).toBe(0);
+    expect(stats.invertedNormals).toBe(0);
+
+    // Compute signed volume: 20x20x20 (8000) minus 10x10x4 pocket (400) = 7600 mm^3
+    const pos = parsed.mesh.positions;
+    let signedVol = 0;
+    for (let t = 0; t < stats.triangleCount; t++) {
+      const b = t * 9;
+      const ax = pos[b], ay = pos[b + 1], az = pos[b + 2];
+      const bx = pos[b + 3], by = pos[b + 4], bz = pos[b + 5];
+      const cx = pos[b + 6], cy = pos[b + 7], cz = pos[b + 8];
+      signedVol +=
+        (ax * (by * cz - bz * cy) +
+          ay * (bz * cx - bx * cz) +
+          az * (bx * cy - by * cx)) /
+        6;
+    }
+    expect(signedVol).toBeCloseTo(7600, 1);
+
+    // Parent object extruder="2" -> toolhead 1 preserved across carved faces
+    expect(parsed.mesh.faceToolheads[0]).toBe(1);
   });
 });
