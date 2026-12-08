@@ -50,10 +50,12 @@ import { applyAxisRangePaint, generateDefaultRangeBands } from './core/paintEngi
 import {
   applyPrintableTexturePaint,
   buildCustomTextureTileFromImage,
+  getPatternUsedTones,
   quantizeRgbaToSelectedColors,
   rematchPaletteColors,
   renderCustomTexturePreviewDataUrl,
   renderTexturePreviewDataUrl,
+  resolveEffectiveTextureToolheadMap,
   subdivideMeshMidpoint,
   TEXTURE_LIBRARY,
 } from './core/texturePaintEngine';
@@ -143,6 +145,9 @@ export function App() {
   const [textureToolheadMap, setTextureToolheadMap] = useState<
     [ToolheadId, ToolheadId, ToolheadId, ToolheadId]
   >([0, 1, 2, 3]);
+  const [textureEnabledTones, setTextureEnabledTones] = useState<
+    [boolean, boolean, boolean, boolean]
+  >([true, true, true, true]);
   const [customTexture, setCustomTexture] = useState<CustomTextureTile | null>(null);
   const [imageMatchPaletteId, setImageMatchPaletteId] = useState<string>('studio');
   const textureFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -726,6 +731,27 @@ export function App() {
   };
 
   // Texture Paint (Whole Body Pattern / Random / Custom Image)
+  const activeBuiltinUsedTones = useMemo(
+    () => getPatternUsedTones(texturePatternId, textureSeed),
+    [texturePatternId, textureSeed]
+  );
+
+  const effectiveBuiltinToolheadMap = useMemo(() => {
+    const hex: [string, string, string, string] = [
+      toolheads[0]?.color ?? '#ffffff',
+      toolheads[1]?.color ?? '#06b6d4',
+      toolheads[2]?.color ?? '#f97316',
+      toolheads[3]?.color ?? '#1e293b',
+    ];
+    return resolveEffectiveTextureToolheadMap(
+      texturePatternId,
+      textureSeed,
+      textureToolheadMap,
+      textureEnabledTones,
+      hex
+    );
+  }, [texturePatternId, textureSeed, textureToolheadMap, textureEnabledTones, toolheads]);
+
   const texturePreviews = useMemo(() => {
     const hex: [string, string, string, string] = [
       toolheads[0]?.color ?? '#ffffff',
@@ -736,10 +762,30 @@ export function App() {
     const map: Record<string, string> = {};
     for (let i = 0; i < TEXTURE_LIBRARY.length; i++) {
       const p = TEXTURE_LIBRARY[i];
-      map[p.id] = renderTexturePreviewDataUrl(p.id, hex, textureToolheadMap, textureSeed);
+      const effMap = resolveEffectiveTextureToolheadMap(
+        p.id,
+        textureSeed,
+        textureToolheadMap,
+        textureEnabledTones,
+        hex
+      );
+      map[p.id] = renderTexturePreviewDataUrl(p.id, hex, effMap, textureSeed);
     }
     return map;
-  }, [toolheads, textureToolheadMap, textureSeed]);
+  }, [toolheads, textureToolheadMap, textureEnabledTones, textureSeed]);
+
+  const ensureValidEnabledTonesForPattern = useCallback(
+    (patternId: string, seed: number, current: readonly [boolean, boolean, boolean, boolean]) => {
+      const used = getPatternUsedTones(patternId, seed);
+      if (used.some((t) => current[t] !== false)) {
+        return current;
+      }
+      const reset: [boolean, boolean, boolean, boolean] = [true, true, true, true];
+      setTextureEnabledTones(reset);
+      return reset;
+    },
+    []
+  );
 
   const runTexturePaint = (opts: {
     patternId: string;
@@ -785,6 +831,56 @@ export function App() {
     }
   };
 
+  const handleToggleBuiltinTone = (toneIdx: number) => {
+    const nextEnabled = textureEnabledTones.map((v, i) =>
+      i === toneIdx ? !v : v
+    ) as [boolean, boolean, boolean, boolean];
+    const activeCount = activeBuiltinUsedTones.filter((t) => nextEnabled[t] !== false).length;
+    if (activeCount === 0) {
+      showToast('Keep at least 1 texture color selected');
+      return;
+    }
+    setTextureEnabledTones(nextEnabled);
+    const hex: [string, string, string, string] = [
+      toolheads[0]?.color ?? '#ffffff',
+      toolheads[1]?.color ?? '#06b6d4',
+      toolheads[2]?.color ?? '#f97316',
+      toolheads[3]?.color ?? '#1e293b',
+    ];
+    const nextMap = resolveEffectiveTextureToolheadMap(
+      texturePatternId,
+      textureSeed,
+      textureToolheadMap,
+      nextEnabled,
+      hex
+    );
+    const def = TEXTURE_LIBRARY.find((t) => t.id === texturePatternId);
+    const name = def?.name ?? texturePatternId;
+    runTexturePaint({
+      patternId: texturePatternId,
+      scaleMm: textureScaleMm,
+      rotationDeg: textureRotationDeg,
+      seed: textureSeed,
+      toolheadMapping: nextMap,
+      customTile: null,
+      label: `Applied ${activeCount} selected ${activeCount === 1 ? 'color' : 'colors'}: ${name}`,
+    });
+  };
+
+  const handleSwapBuiltinColors = () => {
+    setTextureToolheadMap((prev) => {
+      const next = [...prev] as [ToolheadId, ToolheadId, ToolheadId, ToolheadId];
+      if (activeBuiltinUsedTones.length >= 2) {
+        const first = next[activeBuiltinUsedTones[0]];
+        for (let i = 0; i < activeBuiltinUsedTones.length - 1; i++) {
+          next[activeBuiltinUsedTones[i]] = next[activeBuiltinUsedTones[i + 1]];
+        }
+        next[activeBuiltinUsedTones[activeBuiltinUsedTones.length - 1]] = first;
+      }
+      return next;
+    });
+  };
+
   const handleApplyTexturePaint = () => {
     const def = TEXTURE_LIBRARY.find((t) => t.id === texturePatternId);
     const name = customTexture ? customTexture.name : def?.name ?? texturePatternId;
@@ -793,7 +889,7 @@ export function App() {
       scaleMm: textureScaleMm,
       rotationDeg: textureRotationDeg,
       seed: textureSeed,
-      toolheadMapping: textureToolheadMap,
+      toolheadMapping: customTexture ? textureToolheadMap : effectiveBuiltinToolheadMap,
       customTile: customTexture,
       label: `Texture Paint: ${name}`,
     });
@@ -804,6 +900,24 @@ export function App() {
     const nextSeed = Math.floor(Math.random() * 90000) + 100;
     const nextRot = Math.round(Math.random() * 36) * 10;
     const nextScale = pick.defaultScaleMm;
+    const nextEnabled = ensureValidEnabledTonesForPattern(
+      pick.id,
+      nextSeed,
+      textureEnabledTones
+    );
+    const hex: [string, string, string, string] = [
+      toolheads[0]?.color ?? '#ffffff',
+      toolheads[1]?.color ?? '#06b6d4',
+      toolheads[2]?.color ?? '#f97316',
+      toolheads[3]?.color ?? '#1e293b',
+    ];
+    const effMap = resolveEffectiveTextureToolheadMap(
+      pick.id,
+      nextSeed,
+      textureToolheadMap,
+      nextEnabled,
+      hex
+    );
     setCustomTexture(null);
     setTexturePatternId(pick.id);
     setTextureSeed(nextSeed);
@@ -814,7 +928,7 @@ export function App() {
       scaleMm: nextScale,
       rotationDeg: nextRot,
       seed: nextSeed,
-      toolheadMapping: textureToolheadMap,
+      toolheadMapping: effMap,
       customTile: null,
       label: `Random Texture: ${pick.name}`,
     });
@@ -2272,12 +2386,30 @@ export function App() {
                           setCustomTexture(null);
                           setTexturePatternId(pat.id);
                           setTextureScaleMm(pat.defaultScaleMm);
+                          const nextEnabled = ensureValidEnabledTonesForPattern(
+                            pat.id,
+                            textureSeed,
+                            textureEnabledTones
+                          );
+                          const hex: [string, string, string, string] = [
+                            toolheads[0]?.color ?? '#ffffff',
+                            toolheads[1]?.color ?? '#06b6d4',
+                            toolheads[2]?.color ?? '#f97316',
+                            toolheads[3]?.color ?? '#1e293b',
+                          ];
+                          const effMap = resolveEffectiveTextureToolheadMap(
+                            pat.id,
+                            textureSeed,
+                            textureToolheadMap,
+                            nextEnabled,
+                            hex
+                          );
                           runTexturePaint({
                             patternId: pat.id,
                             scaleMm: pat.defaultScaleMm,
                             rotationDeg: textureRotationDeg,
                             seed: textureSeed,
-                            toolheadMapping: textureToolheadMap,
+                            toolheadMapping: effMap,
                             customTile: null,
                             label: `Texture Paint: ${pat.name}`,
                           });
@@ -2295,6 +2427,76 @@ export function App() {
                     );
                   })}
                 </div>
+
+                {!customTexture && (
+                  <div className="custom-tex-card">
+                    <div className="custom-tex-header">
+                      <span className="custom-tex-colors-title">
+                        Pattern Colors (check which colors to apply):
+                      </span>
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        onClick={handleSwapBuiltinColors}
+                      >
+                        Swap Colors
+                      </button>
+                    </div>
+                    <div className="custom-tex-colors-grid">
+                      {activeBuiltinUsedTones.map((toneIdx) => {
+                        const isChecked = textureEnabledTones[toneIdx] !== false;
+                        const activeCount = activeBuiltinUsedTones.filter(
+                          (t) => textureEnabledTones[t] !== false
+                        ).length;
+                        const mappedTh = textureToolheadMap[toneIdx] ?? 0;
+                        const fallbackTh = effectiveBuiltinToolheadMap[toneIdx] ?? mappedTh;
+                        const swatchHex = toolheads[mappedTh]?.color ?? '#ffffff';
+                        const filamentName = toolheads[mappedTh]?.name ?? `T${mappedTh}`;
+                        return (
+                          <div
+                            key={toneIdx}
+                            className={`custom-tex-color-item builtin-tex-color-row ${isChecked ? 'checked' : 'excluded'}`}
+                            title={
+                              isChecked
+                                ? `Tone ${toneIdx + 1}: T${mappedTh} (${filamentName})`
+                                : `Tone ${toneIdx + 1} excluded (remapped → T${fallbackTh})`
+                            }
+                          >
+                            <label className="builtin-tex-check-label">
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                disabled={isChecked && activeCount <= 1}
+                                onChange={() => handleToggleBuiltinTone(toneIdx)}
+                              />
+                              <span
+                                className="custom-tex-swatch"
+                                style={{ backgroundColor: swatchHex }}
+                              />
+                              <span className="custom-tex-hex mono">
+                                {isChecked ? swatchHex.toUpperCase() : `Skip→T${fallbackTh}`}
+                              </span>
+                            </label>
+                            <button
+                              type="button"
+                              className="builtin-tex-slot-btn mono"
+                              title={`Click to cycle toolhead for Tone ${toneIdx + 1}`}
+                              onClick={() => {
+                                setTextureToolheadMap((prev) => {
+                                  const next = [...prev] as [ToolheadId, ToolheadId, ToolheadId, ToolheadId];
+                                  next[toneIdx] = ((next[toneIdx] + 1) % 4) as ToolheadId;
+                                  return next;
+                                });
+                              }}
+                            >
+                              T{mappedTh}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
                 <div className="setting-item">
                   <div className="setting-label">
@@ -2326,62 +2528,65 @@ export function App() {
                   />
                 </div>
 
-                <div className="setting-item">
-                  <div className="setting-label">
-                    <span>Pattern Toolhead Mapping</span>
-                    <button
-                      type="button"
-                      className="mini-btn"
-                      onClick={() => {
-                        const activeCnt = customTexture
-                          ? (customTexture.colorCount ?? customTexture.matchedPaletteColors?.length ?? 4)
-                          : (TEXTURE_LIBRARY.find((p) => p.id === texturePatternId)?.colorLevels ?? 4);
-                        setTextureToolheadMap((prev) => {
-                          if (activeCnt === 2) {
-                            return [prev[1], prev[0], prev[2], prev[3]];
-                          }
-                          const next = [...prev] as [ToolheadId, ToolheadId, ToolheadId, ToolheadId];
-                          const first = next[0];
-                          for (let i = 0; i < activeCnt - 1; i++) next[i] = next[i + 1];
-                          next[activeCnt - 1] = first;
-                          return next;
-                        });
-                      }}
-                    >
-                      Swap Colors
-                    </button>
+                {customTexture && (
+                  <div className="setting-item">
+                    <div className="setting-label">
+                      <span>Pattern Toolhead Mapping</span>
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        onClick={() => {
+                          const activeCnt =
+                            customTexture.colorCount ??
+                            customTexture.matchedPaletteColors?.length ??
+                            4;
+                          setTextureToolheadMap((prev) => {
+                            if (activeCnt === 2) {
+                              return [prev[1], prev[0], prev[2], prev[3]];
+                            }
+                            const next = [...prev] as [ToolheadId, ToolheadId, ToolheadId, ToolheadId];
+                            const first = next[0];
+                            for (let i = 0; i < activeCnt - 1; i++) next[i] = next[i + 1];
+                            next[activeCnt - 1] = first;
+                            return next;
+                          });
+                        }}
+                      >
+                        Swap Colors
+                      </button>
+                    </div>
+                    <div className="tone-map-row">
+                      {textureToolheadMap
+                        .slice(
+                          0,
+                          customTexture.colorCount ??
+                            customTexture.matchedPaletteColors?.length ??
+                            4
+                        )
+                        .map((thId, toneIdx) => (
+                          <button
+                            key={toneIdx}
+                            type="button"
+                            className="tone-chip-btn"
+                            title={`Click to cycle toolhead for pattern Tone ${toneIdx + 1}`}
+                            onClick={() => {
+                              setTextureToolheadMap((prev) => {
+                                const next = [...prev] as [ToolheadId, ToolheadId, ToolheadId, ToolheadId];
+                                next[toneIdx] = ((next[toneIdx] + 1) % 4) as ToolheadId;
+                                return next;
+                              });
+                            }}
+                          >
+                            <span
+                              className="tone-swatch-dot"
+                              style={{ background: toolheads[thId]?.color ?? '#ffffff' }}
+                            />
+                            <span>T{thId}</span>
+                          </button>
+                        ))}
+                    </div>
                   </div>
-                  <div className="tone-map-row">
-                    {textureToolheadMap
-                      .slice(
-                        0,
-                        customTexture
-                          ? (customTexture.colorCount ?? customTexture.matchedPaletteColors?.length ?? 4)
-                          : (TEXTURE_LIBRARY.find((p) => p.id === texturePatternId)?.colorLevels ?? 4)
-                      )
-                      .map((thId, toneIdx) => (
-                        <button
-                          key={toneIdx}
-                          type="button"
-                          className="tone-chip-btn"
-                          title={`Click to cycle toolhead for pattern Tone ${toneIdx + 1}`}
-                          onClick={() => {
-                            setTextureToolheadMap((prev) => {
-                              const next = [...prev] as [ToolheadId, ToolheadId, ToolheadId, ToolheadId];
-                              next[toneIdx] = ((next[toneIdx] + 1) % 4) as ToolheadId;
-                              return next;
-                            });
-                          }}
-                        >
-                          <span
-                            className="tone-swatch-dot"
-                            style={{ background: toolheads[thId]?.color ?? '#ffffff' }}
-                          />
-                          <span>T{thId}</span>
-                        </button>
-                      ))}
-                  </div>
-                </div>
+                )}
 
                 <div className="setting-item">
                   <div className="setting-label">

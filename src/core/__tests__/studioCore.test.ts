@@ -60,9 +60,11 @@ import {
   applyTexturePaint,
   extractQuantizedImageTexture,
   getPatternTile,
+  getPatternUsedTones,
   quantizeRgbaToSelectedColors,
   refineLongEdgesForTexture,
   rematchPaletteColors,
+  resolveEffectiveTextureToolheadMap,
   subdivideMeshMidpoint,
   TEXTURE_LIBRARY,
 } from '../texturePaintEngine';
@@ -2991,5 +2993,43 @@ describe('Smart Fill By Angle Cursor Area Selection', () => {
 
     // Parent object extruder="2" -> toolhead 1 preserved across carved faces
     expect(parsed.mesh.faceToolheads[0]).toBe(1);
+  });
+
+  it('built-in texture color checkboxes collapse excluded tones cleanly and respect solidBedBase', () => {
+    expect(getPatternUsedTones('zebra-stripes', 1337)).toEqual([0, 3]);
+    expect(getPatternUsedTones('croc-scutes', 1337)).toEqual([0, 1, 2, 3]);
+    expect(getPatternUsedTones('honeycomb', 1337)).toEqual([1, 2, 3]);
+
+    const baseMap: [ToolheadId, ToolheadId, ToolheadId, ToolheadId] = [0, 1, 2, 3];
+    // Uncheck tones 0 and 3 -> only tones 1 and 2 remain active (toolheads T1 and T2)
+    const effMap = resolveEffectiveTextureToolheadMap(
+      'croc-scutes',
+      1337,
+      baseMap,
+      [false, true, true, false],
+      ['#FFFFFF', '#06B6D4', '#F97316', '#1E293B']
+    );
+    expect(effMap).toEqual([1, 1, 2, 2]);
+
+    const cube = createPrimitiveMeshData('cube', 24, 0);
+    const painted = applyPrintableTexturePaint(cube, {
+      patternId: 'croc-scutes',
+      scaleMm: 20,
+      rotationDeg: 0,
+      seed: 1337,
+      toolheadMapping: effMap,
+      projectionMode: 'triplanar-smooth',
+      printClean: true,
+      solidBedBase: true,
+    });
+    expect(painted.changed).toBe(true);
+    const present = new Set<number>();
+    for (let i = 0; i < painted.mesh.faceToolheads.length; i++) {
+      present.add(painted.mesh.faceToolheads[i]);
+    }
+    expect(present.has(0)).toBe(false);
+    expect(present.has(3)).toBe(false);
+    expect(present.has(1)).toBe(true);
+    expect(present.has(2)).toBe(true);
   });
 });

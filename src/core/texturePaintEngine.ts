@@ -603,6 +603,93 @@ function parseHexBytes(hex: string): [number, number, number] {
   ];
 }
 
+/**
+ * Returns the sorted unique tone indices (0..3) actually emitted by a built-in pattern tile.
+ */
+export function getPatternUsedTones(patternId: string, seed: number = 1337): number[] {
+  const tile = getPatternTile(patternId, seed);
+  const present = [false, false, false, false];
+  let foundCount = 0;
+  for (let i = 0; i < tile.length; i++) {
+    const tone = tile[i] & 3;
+    if (!present[tone]) {
+      present[tone] = true;
+      foundCount++;
+      if (foundCount === 4) break;
+    }
+  }
+  const tones: number[] = [];
+  for (let t = 0; t < 4; t++) {
+    if (present[t]) tones.push(t);
+  }
+  return tones.length > 0 ? tones : [0];
+}
+
+/**
+ * Resolves an effective 4-entry tone -> toolhead mapping for a built-in pattern when some
+ * pattern colors/tones are unchecked, remapping excluded tones to the closest active tone.
+ */
+export function resolveEffectiveTextureToolheadMap(
+  patternId: string,
+  seed: number,
+  baseMapping: readonly [ToolheadId, ToolheadId, ToolheadId, ToolheadId],
+  enabledTones: readonly boolean[],
+  paletteHex?: readonly string[]
+): [ToolheadId, ToolheadId, ToolheadId, ToolheadId] {
+  const usedTones = getPatternUsedTones(patternId, seed);
+  const activeTones = usedTones.filter((t) => enabledTones[t] !== false);
+  const fallbackPool = activeTones.length > 0 ? activeTones : usedTones;
+  const resolved: [ToolheadId, ToolheadId, ToolheadId, ToolheadId] = [
+    baseMapping[0],
+    baseMapping[1],
+    baseMapping[2],
+    baseMapping[3],
+  ];
+
+  const rgbOfTone = (tone: number): [number, number, number] | null => {
+    if (!paletteHex) return null;
+    const th = baseMapping[tone] ?? 0;
+    const hex = paletteHex[th];
+    return hex ? parseHexBytes(hex) : null;
+  };
+
+  for (let t = 0; t < 4; t++) {
+    if (enabledTones[t] !== false && usedTones.includes(t)) {
+      resolved[t] = baseMapping[t];
+      continue;
+    }
+    let bestTone = fallbackPool[0];
+    let bestLayerDist = Infinity;
+    let bestColorDist = Infinity;
+    const targetRgb = rgbOfTone(t);
+
+    for (const candidate of fallbackPool) {
+      const layerDist = Math.abs(candidate - t);
+      let colorDist = 0;
+      if (targetRgb) {
+        const candRgb = rgbOfTone(candidate);
+        if (candRgb) {
+          const dr = targetRgb[0] - candRgb[0];
+          const dg = targetRgb[1] - candRgb[1];
+          const db = targetRgb[2] - candRgb[2];
+          colorDist = dr * dr + dg * dg + db * db;
+        }
+      }
+      if (
+        layerDist < bestLayerDist ||
+        (layerDist === bestLayerDist && colorDist < bestColorDist)
+      ) {
+        bestLayerDist = layerDist;
+        bestColorDist = colorDist;
+        bestTone = candidate;
+      }
+    }
+    resolved[t] = baseMapping[bestTone];
+  }
+
+  return resolved;
+}
+
 function rgbToLab(r: number, g: number, b: number): [number, number, number] {
   const toLin = (c: number) => {
     const s = c / 255;
