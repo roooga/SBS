@@ -39,10 +39,15 @@ function sanitizeModelName(name: string): string {
 function buildCleanExportTriangles(
   triCount: number,
   vertexIds: Int32Array,
-  faceToolheads: Uint8Array
-): { trianglesXml: string; keptTriCount: number } {
+  faceToolheads: Int8Array | Uint8Array,
+  toolheads: ToolheadSlot[]
+): {
+  trianglesXml: string;
+  keptTriCount: number;
+  inUseSlots: ToolheadSlot[];
+} {
   if (triCount === 0) {
-    return { trianglesXml: '', keptTriCount: 0 };
+    return { trianglesXml: '', keptTriCount: 0, inUseSlots: toolheads.slice(0, 1) };
   }
 
   // Filter collapsed zero-edge slivers (v1===v2 etc.) and exact duplicate faces without
@@ -54,7 +59,9 @@ function buildCleanExportTriangles(
   const faceB = new Int32Array(faceCap);
   const faceC = new Int32Array(faceCap);
 
-  const trianglesLines: string[] = [];
+  const keptTris: Array<{ v1: number; v2: number; v3: number; th: ToolheadId }> = [];
+  const usedSlotIds = new Set<number>();
+
   for (let t = 0; t < triCount; t++) {
     const b = t * 3;
     const v1 = vertexIds[b];
@@ -83,14 +90,34 @@ function buildCleanExportTriangles(
     faceB[fh] = s1;
     faceC[fh] = s2;
 
-    const th = (faceToolheads[t] ?? 0) as ToolheadId;
-    const paintCode = SLICER_PAINT_COLOR_CODES[th] ?? '4';
-    trianglesLines.push(
-      `          <triangle v1="${v1}" v2="${v2}" v3="${v3}" pid="1" p1="${th}" paint_color="${paintCode}" slic3rpe:mmu_segmentation="${paintCode}" />`
-    );
+    const rawTh = faceToolheads[t] ?? 0;
+    const th = (rawTh >= 0 && rawTh <= 3 ? rawTh : 0) as ToolheadId;
+    keptTris.push({ v1, v2, v3, th });
+    usedSlotIds.add(th);
   }
 
-  return { trianglesXml: trianglesLines.join('\n'), keptTriCount: trianglesLines.length };
+  // Keep slots in ascending slot order (0..3) and omit freed/unused slots from <basematerials>
+  const orderedSlots = [...toolheads].sort((a, b) => a.id - b.id);
+  const filteredSlots = orderedSlots.filter((slot) => usedSlotIds.has(slot.id));
+  const inUseSlots = filteredSlots.length > 0 ? filteredSlots : orderedSlots.slice(0, 1);
+
+  const slotToMatIdx = new Map<number, number>();
+  inUseSlots.forEach((slot, idx) => slotToMatIdx.set(slot.id, idx));
+
+  const trianglesLines = new Array<string>(keptTris.length);
+  for (let i = 0; i < keptTris.length; i++) {
+    const tri = keptTris[i];
+    const matIdx = slotToMatIdx.get(tri.th) ?? 0;
+    const paintCode = SLICER_PAINT_COLOR_CODES[tri.th] ?? '4';
+    trianglesLines[i] =
+      `          <triangle v1="${tri.v1}" v2="${tri.v2}" v3="${tri.v3}" pid="1" p1="${matIdx}" p2="${matIdx}" p3="${matIdx}" paint_color="${paintCode}" slic3rpe:mmu_segmentation="${paintCode}" />`;
+  }
+
+  return {
+    trianglesXml: trianglesLines.join('\n'),
+    keptTriCount: keptTris.length,
+    inUseSlots,
+  };
 }
 
 function formatCoord(val: number): string {
@@ -165,7 +192,23 @@ export async function export3MF(
 </Relationships>
 `;
 
-  const baseMaterialsXml = toolheads
+  const exportSlots = new Uint8Array(triCount);
+  const srcSlots =
+    mesh.triangleSlot && mesh.triangleSlot.length === triCount
+      ? mesh.triangleSlot
+      : mesh.faceToolheads;
+  for (let t = 0; t < triCount; t++) {
+    const raw = srcSlots[t] ?? -1;
+    exportSlots[t] = raw >= 0 && raw <= 3 ? raw : (mesh.faceToolheads[t] ?? 0);
+  }
+  const { trianglesXml, keptTriCount, inUseSlots } = buildCleanExportTriangles(
+    triCount,
+    vertexIds,
+    exportSlots,
+    toolheads
+  );
+
+  const baseMaterialsXml = inUseSlots
     .map(
       (slot) =>
         `        <base name="${escapeXml(`${slot.code} - ${slot.name} (${slot.filament})`)}" displaycolor="${normalizeHexRGBA(slot.color)}" />`
@@ -182,12 +225,6 @@ export async function export3MF(
     verticesLines[i] = `          <vertex x="${vx}" y="${vy}" z="${vz}" />`;
   }
   const verticesXml = verticesLines.join('\n');
-
-  const { trianglesXml, keptTriCount } = buildCleanExportTriangles(
-    triCount,
-    vertexIds,
-    mesh.faceToolheads
-  );
 
   const bedCenterX = options.centerOnBuildPlate ? SNAPMAKER_U1.buildVolume.x / 2 : 0;
   const bedCenterY = options.centerOnBuildPlate ? SNAPMAKER_U1.buildVolume.y / 2 : 0;
@@ -215,6 +252,19 @@ ${trianglesXml}
   <build/>
 </model>
 `;
+
+  // Verify written XML back: count distinct p1 values across all written <triangle> elements
+  const distinctP1Values = new Set<number>();
+  const p1CheckRegex = /<triangle\b[^>]*\bp1="(\d+)"/g;
+  let p1Match: RegExpExecArray | null;
+  while ((p1Match = p1CheckRegex.exec(object1Xml)) !== null) {
+    distinctP1Values.add(Number(p1Match[1]));
+  }
+  if (inUseSlots.length > 1 && distinctP1Values.size < 2) {
+    throw new Error(
+      `3MF export aborted: ${inUseSlots.length} toolhead slots are in use, but written XML contains only ${distinctP1Values.size} distinct p1 value(s).`
+    );
+  }
 
   const rootModelXml = `<?xml version="1.0" encoding="UTF-8"?>
 <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" xmlns:slic3rpe="http://schemas.slic3r.org/3mf/2017/06" requiredextensions="p">

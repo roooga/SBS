@@ -6,6 +6,7 @@ interface ColorPickerPopoverProps {
   color: string;
   slotCode: string;
   anchorRect: { top: number; left: number; bottom: number; right: number };
+  onLivePreview?: (nextHex: string) => void;
   onChange: (nextHex: string) => void;
   onClose: () => void;
 }
@@ -43,19 +44,23 @@ function hexToHsl(hex: string): [number, number, number] {
 }
 
 function hslToHex(h: number, s: number, l: number): string {
-  const sn = Math.max(0, Math.min(100, s)) / 100;
-  const ln = Math.max(0, Math.min(100, l)) / 100;
+  const hn = Number.isFinite(h) ? ((h % 360) + 360) % 360 : 0;
+  const sn = Math.max(0, Math.min(100, Number.isFinite(s) ? s : 0)) / 100;
+  const ln = Math.max(0, Math.min(100, Number.isFinite(l) ? l : 0)) / 100;
   const c = (1 - Math.abs(2 * ln - 1)) * sn;
-  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const x = c * (1 - Math.abs(((hn / 60) % 2) - 1));
   const m = ln - c / 2;
   let r = 0, g = 0, b = 0;
-  if (h < 60) { r = c; g = x; }
-  else if (h < 120) { r = x; g = c; }
-  else if (h < 180) { g = c; b = x; }
-  else if (h < 240) { g = x; b = c; }
-  else if (h < 300) { r = x; b = c; }
+  if (hn < 60) { r = c; g = x; }
+  else if (hn < 120) { r = x; g = c; }
+  else if (hn < 180) { g = c; b = x; }
+  else if (hn < 240) { g = x; b = c; }
+  else if (hn < 300) { r = x; b = c; }
   else { r = c; b = x; }
-  const toByte = (v: number) => Math.round((v + m) * 255).toString(16).padStart(2, '0');
+  const toByte = (v: number) =>
+    Math.max(0, Math.min(255, Math.round((v + m) * 255) || 0))
+      .toString(16)
+      .padStart(2, '0');
   return `#${toByte(r)}${toByte(g)}${toByte(b)}`.toUpperCase();
 }
 
@@ -63,6 +68,7 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
   color,
   slotCode,
   anchorRect,
+  onLivePreview,
   onChange,
   onClose,
 }) => {
@@ -70,16 +76,29 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
   const normColor = normalizeHex6(color);
   const [hexDraft, setHexDraft] = useState(normColor);
   const [hsl, setHsl] = useState<[number, number, number]>(() => hexToHsl(normColor));
+  const isDraggingSliderRef = useRef(false);
+  const latestHexRef = useRef(normColor);
+  const committedHexRef = useRef(normColor);
 
   useEffect(() => {
+    if (isDraggingSliderRef.current) return;
     const next = normalizeHex6(color);
     setHexDraft(next);
     setHsl(hexToHsl(next));
+    latestHexRef.current = next;
+    committedHexRef.current = next;
   }, [color]);
 
   useEffect(() => {
     const handlePointerDown = (e: MouseEvent) => {
       if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
+        if (isDraggingSliderRef.current) {
+          isDraggingSliderRef.current = false;
+          if (latestHexRef.current !== committedHexRef.current) {
+            committedHexRef.current = latestHexRef.current;
+            onChange(latestHexRef.current);
+          }
+        }
         onClose();
       }
     };
@@ -96,19 +115,36 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
       window.removeEventListener('mousedown', handlePointerDown);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [onClose]);
+  }, [onClose, onChange]);
 
   const width = 236;
   const approxHeight = 290;
   const left = Math.max(8, Math.min(anchorRect.left - width - 8, window.innerWidth - width - 12));
   const top = Math.max(8, Math.min(anchorRect.top - 12, window.innerHeight - approxHeight - 12));
 
+  const finishSliderDrag = () => {
+    if (!isDraggingSliderRef.current) return;
+    isDraggingSliderRef.current = false;
+    if (latestHexRef.current !== committedHexRef.current) {
+      committedHexRef.current = latestHexRef.current;
+      onChange(latestHexRef.current);
+    }
+  };
+
   const applyHsl = (nextH: number, nextS: number, nextL: number) => {
     setHsl([nextH, nextS, nextL]);
     const nextHex = hslToHex(nextH, nextS, nextL);
     setHexDraft(nextHex);
-    onChange(nextHex);
+    latestHexRef.current = nextHex;
+    if (isDraggingSliderRef.current && onLivePreview) {
+      onLivePreview(nextHex);
+    } else {
+      committedHexRef.current = nextHex;
+      onChange(nextHex);
+    }
   };
+
+  const displayHex = normalizeHex6(hexDraft);
 
   return (
     <div
@@ -129,12 +165,15 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
           <button
             key={preset}
             type="button"
-            className={`color-preset-chip ${normColor === preset ? 'active' : ''}`}
+            className={`color-preset-chip ${displayHex === preset ? 'active' : ''}`}
             style={{ backgroundColor: preset }}
             title={preset}
             onClick={() => {
+              isDraggingSliderRef.current = false;
               setHexDraft(preset);
               setHsl(hexToHsl(preset));
+              latestHexRef.current = preset;
+              committedHexRef.current = preset;
               onChange(preset);
             }}
           />
@@ -150,6 +189,10 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
             max={359}
             value={hsl[0]}
             className="hue-slider"
+            onPointerDown={() => { isDraggingSliderRef.current = true; }}
+            onPointerUp={finishSliderDrag}
+            onPointerCancel={finishSliderDrag}
+            onBlur={finishSliderDrag}
             onChange={(e) => applyHsl(Number(e.target.value), hsl[1], hsl[2])}
           />
         </label>
@@ -160,6 +203,10 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
             min={0}
             max={100}
             value={hsl[1]}
+            onPointerDown={() => { isDraggingSliderRef.current = true; }}
+            onPointerUp={finishSliderDrag}
+            onPointerCancel={finishSliderDrag}
+            onBlur={finishSliderDrag}
             onChange={(e) => applyHsl(hsl[0], Number(e.target.value), hsl[2])}
           />
         </label>
@@ -170,13 +217,17 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
             min={5}
             max={95}
             value={hsl[2]}
+            onPointerDown={() => { isDraggingSliderRef.current = true; }}
+            onPointerUp={finishSliderDrag}
+            onPointerCancel={finishSliderDrag}
+            onBlur={finishSliderDrag}
             onChange={(e) => applyHsl(hsl[0], hsl[1], Number(e.target.value))}
           />
         </label>
       </div>
 
       <div className="color-popover-footer">
-        <span className="color-preview-dot" style={{ backgroundColor: normColor }} />
+        <span className="color-preview-dot" style={{ backgroundColor: displayHex }} />
         <input
           type="text"
           className="cad-input mono text-xs flex-1"
@@ -188,6 +239,8 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
             if (/^#?[0-9a-fA-F]{6}$/.test(val.trim())) {
               const next = normalizeHex6(val);
               setHsl(hexToHsl(next));
+              latestHexRef.current = next;
+              committedHexRef.current = next;
               onChange(next);
             }
           }}
@@ -195,12 +248,14 @@ export const ColorPickerPopover: React.FC<ColorPickerPopoverProps> = ({
         <input
           type="color"
           className="native-color-mini"
-          value={normColor}
+          value={displayHex}
           title="System Color Picker"
           onChange={(e) => {
             const next = normalizeHex6(e.target.value);
             setHexDraft(next);
             setHsl(hexToHsl(next));
+            latestHexRef.current = next;
+            committedHexRef.current = next;
             onChange(next);
           }}
         />

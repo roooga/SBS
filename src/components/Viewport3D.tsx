@@ -4,37 +4,58 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { MeshBVH } from 'three-mesh-bvh';
 import { SNAPMAKER_U1 } from '../constants/snapmakerU1';
 import {
-  buildViewportGeometry,
-  cloneMeshData,
-  computePerTriangleNormals,
   analyzeTopology,
+  buildViewportGeometry,
+  computePerTriangleNormals,
   MeshTopology,
   translateMesh,
+  validateTriangleSlotLength,
 } from '../core/meshUtils';
+
+const SRGB_TO_LINEAR_LUT: Float32Array = (() => {
+  const lut = new Float32Array(256);
+  const c = new THREE.Color();
+  for (let i = 0; i < 256; i++) {
+    c.setRGB(i / 255, 0, 0, THREE.SRGBColorSpace);
+    lut[i] = Number.isFinite(c.r) ? Math.max(0, Math.min(1, c.r)) : 0;
+  }
+  return lut;
+})();
 import {
   createMultiMaterialShader,
+  safeSetHexToThreeColor,
+  setShaderLivePreviewColor,
   updateShaderPalette,
 } from '../core/multiMaterialShader';
 import {
-  applyPrecisionEditTriangles,
-  applyToolheadToTriangles,
-  buildScreenVisibilityBuffer,
-  collectAreaTrianglesInScreenRegion,
   collectAxisRangeTriangles,
   collectBrushTrianglesBVH,
   collectSmartFillTriangles,
-  paintSphereBrushBVH,
-  ScreenVisibilityBuffer,
   smartFillByAngle,
 } from '../core/paintEngine';
+import {
+  AiAssistCapturedView,
+  AiAssistViewName,
+  captureAiAssistViewsOffscreen,
+  clearAiAssistIdRenderTarget,
+  createAiAssistIdRenderTarget,
+} from '../core/aiAssistEngine';
+import {
+  AiAssistPreviewMode,
+  AiAssistTriangleProjectionData,
+  renderPerTrianglePreviewViews,
+} from '../core/aiAssistImportEngine';
 import {
   ActiveTool,
   EditableMeshData,
   RangeAxis,
   RangeDimensionOverlay,
+  SlotStrokeDelta,
   SmartFillMode,
   ToolheadId,
   ToolheadSlot,
+  ViewportPerfMetrics,
+  ViewportRuntimeError,
 } from '../types/studio';
 import { CameraPreset, ViewCube } from './ViewCube';
 
@@ -71,9 +92,77 @@ interface Viewport3DProps {
   rangeDimensions: RangeDimensionOverlay[];
   onPickRangePointComplete: (coord: number, point: [number, number, number]) => void;
   onCommitMesh: (next: EditableMeshData, label: string) => void;
+  triangleSlotRef?: React.MutableRefObject<Int8Array>;
+  triangleManualRef?: React.MutableRefObject<Uint8Array>;
+  manualMarksRef?: React.MutableRefObject<Map<number, number>>;
+  markTriangles?: (indices: ArrayLike<number>, slot: number) => void;
+  unmarkTriangles?: (indices: ArrayLike<number>, fallbackSlots?: Int8Array | Uint8Array | null) => void;
+  resetViewportResourcesRef?: React.MutableRefObject<{
+    disposeGeometryAndMaterials: () => void;
+    recreateAndClearIdTarget: () => void;
+  } | null>;
+  onCommitSlotStroke: (delta: SlotStrokeDelta, label: string) => void;
+  slotRevision?: number;
+  forceRawFallback?: boolean;
+  onRuntimeError?: (err: ViewportRuntimeError) => void;
+  onPerfMetrics?: (metrics: ViewportPerfMetrics) => void;
+  enqueueDirtyTrisRef?: React.MutableRefObject<
+    ((tris?: Uint32Array | number[] | null) => void) | null
+  >;
   pickPlatePointMode: boolean;
   onMoveModelToPlatePoint: (x: number, y: number) => void;
   onHoverInfo: (info: string | null) => void;
+  aiAssistCaptureRef?: React.MutableRefObject<
+    | ((
+        views: AiAssistViewName[],
+        modelName: string
+      ) => Promise<Partial<Record<AiAssistViewName, AiAssistCapturedView>>>)
+    | null
+  >;
+  aiAssistPreviewRef?: React.MutableRefObject<
+    | ((
+        projectionData: AiAssistTriangleProjectionData,
+        mode: AiAssistPreviewMode,
+        showUnassigned: boolean,
+        triToolheads?: Int8Array | Uint8Array | null,
+        toolheadColors?: readonly [string, string, string, string] | null,
+        frozenColors?: Uint8Array | null,
+        frozenHasColor?: Uint8Array | null
+      ) => Promise<Partial<Record<AiAssistViewName, string>>>)
+    | null
+  >;
+  aiViewportColorOverride?: {
+    mode: AiAssistPreviewMode;
+    projectionData: AiAssistTriangleProjectionData;
+    showUnassigned: boolean;
+    triToolheads?: Int8Array | Uint8Array | null;
+    triCluster?: Int16Array | null;
+    highlightedCluster?: number | null;
+  } | null;
+  projectionFrozen?: boolean;
+  projectionFrozenRef?: React.MutableRefObject<boolean>;
+  toolheadsRef?: React.MutableRefObject<ToolheadSlot[]>;
+  frozenTriColorsRef?: React.MutableRefObject<Uint8Array | null>;
+  frozenTriHasColorRef?: React.MutableRefObject<Uint8Array | null>;
+  frozenColorRevision?: number;
+  pushColoursToMeshRef?: React.MutableRefObject<
+    | ((
+        dirtyTris?: ArrayLike<number> | null,
+        overrides?: {
+          toolheads?: ToolheadSlot[];
+          projectionFrozen?: boolean;
+          frozenColorRevision?: number;
+        }
+      ) => void)
+    | null
+  >;
+  livePalettePreviewRef?: React.MutableRefObject<
+    ((slotIndex: number | null, hex?: string) => void) | null
+  >;
+  validatePipelineMeshRef?: React.MutableRefObject<
+    ((context: string) => { valid: boolean; reason?: string }) | null
+  >;
+  onPipelineStatusError?: (message: string) => void;
 }
 
 function createBuildPlateTexture(): THREE.CanvasTexture {
@@ -147,11 +236,6 @@ function createBuildPlateTexture(): THREE.CanvasTexture {
   ctx.font = 'bold 24px "JetBrains Mono", monospace';
   ctx.textAlign = 'left';
   ctx.fillText('SNAPMAKER U1  |  270 × 270 × 270 mm', 26, size - 26);
-
-  ctx.textAlign = 'right';
-  ctx.fillStyle = 'rgba(6, 182, 212, 0.55)';
-  ctx.font = '600 18px "JetBrains Mono", monospace';
-  ctx.fillText('4-TOOLHEAD INDEPENDENT • NO PURGE TOWER', size - 26, size - 26);
 
   // T0-T3 front dock indicator ticks
   const dockColors = ['#F1F5F9', '#06B6D4', '#F97316', '#64748B'];
@@ -394,21 +478,61 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
     rangeDimensions,
     onPickRangePointComplete,
     onCommitMesh,
+    slotRevision,
+    forceRawFallback,
+    enqueueDirtyTrisRef,
     pickPlatePointMode,
     onMoveModelToPlatePoint,
     onHoverInfo,
+    aiAssistCaptureRef,
+    aiAssistPreviewRef,
+    aiViewportColorOverride,
+    projectionFrozen,
+    projectionFrozenRef,
+    toolheadsRef,
+    frozenTriColorsRef,
+    frozenTriHasColorRef,
+    frozenColorRevision,
+    pushColoursToMeshRef,
+    livePalettePreviewRef,
+    validatePipelineMeshRef,
   } = props;
 
   const containerRef = useRef<HTMLDivElement>(null);
   const [camQuat, setCamQuat] = useState(() => new THREE.Quaternion());
-  const [areaDragPts, setAreaDragPts] = useState<Array<{ x: number; y: number }>>([]);
+
+  // Default refs so child handlers/render loop never read `.current` off an undefined prop ref
+  const defaultTriangleSlotRef = useRef<Int8Array>(new Int8Array(0));
+  const defaultTriangleManualRef = useRef<Uint8Array>(new Uint8Array(0));
+  const defaultManualMarksRef = useRef<Map<number, number>>(new Map());
+  const defaultFrozenColorsRef = useRef<Uint8Array | null>(null);
+  const defaultFrozenHasRef = useRef<Uint8Array | null>(null);
+  const defaultProjectionFrozenRef = useRef<boolean>(false);
+  const defaultToolheadsRef = useRef<ToolheadSlot[]>(props.toolheads);
+  defaultToolheadsRef.current = props.toolheads;
+  const noopMarkTriangles = (_indices: ArrayLike<number>, _slot?: number | Int8Array | Uint8Array | null) => {};
+
+  const resolvedProps = {
+    ...props,
+    triangleSlotRef: props.triangleSlotRef ?? defaultTriangleSlotRef,
+    triangleManualRef: props.triangleManualRef ?? defaultTriangleManualRef,
+    manualMarksRef: props.manualMarksRef ?? defaultManualMarksRef,
+    frozenTriColorsRef: props.frozenTriColorsRef ?? defaultFrozenColorsRef,
+    frozenTriHasColorRef: props.frozenTriHasColorRef ?? defaultFrozenHasRef,
+    projectionFrozenRef: projectionFrozenRef ?? defaultProjectionFrozenRef,
+    toolheadsRef: toolheadsRef ?? defaultToolheadsRef,
+    markTriangles: props.markTriangles ?? noopMarkTriangles,
+    unmarkTriangles: props.unmarkTriangles ?? noopMarkTriangles,
+  };
 
   // Mutable refs for Three.js scene objects & latest props in event handlers
-  const propsRef = useRef(props);
-  propsRef.current = props;
+  const propsRef = useRef(resolvedProps);
+  propsRef.current = resolvedProps;
 
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const idRenderTargetRef = useRef<THREE.WebGLRenderTarget | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const mainMeshRef = useRef<THREE.Mesh | null>(null);
   const wireframeRef = useRef<THREE.LineSegments | null>(null);
@@ -424,29 +548,62 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
   const faceNormalsRef = useRef<Float32Array>(new Float32Array(0));
   const topologyRef = useRef<MeshTopology | null>(null);
 
-  // Active stroke working buffer
-  const strokeWorkingMeshRef = useRef<EditableMeshData | null>(null);
+  // Active sparse stroke tracker (no full array copy or setState per pointer event)
+  const activeStrokeRef = useRef<{
+    tool: ActiveTool;
+    changedMap: Map<number, { prevSlot: number; prevManual: number }>;
+  } | null>(null);
   const isPaintingStrokeRef = useRef(false);
   const lastPreviewFaceRef = useRef<string>('');
   const lastPreviewCountRef = useRef<number>(0);
   const smartFillFuncsRef = useRef({ collectSmartFillTriangles, smartFillByAngle });
-  smartFillFuncsRef.current = { collectSmartFillTriangles, smartFillByAngle };
 
-  // Smart Fill By-Angle hold-and-drag area selection buffers
-  const anglePressRef = useRef<{
-    startX: number;
-    startY: number;
-    isDraggingArea: boolean;
-    hitFaceIndex: number | null;
+  // Persistent GPU colour & highlight attributes + RAF batch-upload state
+  const customColorAttrRef = useRef<THREE.BufferAttribute | null>(null);
+  const hlAttrRef = useRef<THREE.BufferAttribute | null>(null);
+  const uploadDirtyRef = useRef(false);
+  const fullUploadNeededRef = useRef(true);
+  const dirtyTrisRef = useRef<number[]>([]);
+  const localPushColoursRef = useRef<
+    (
+      dirtyTris?: ArrayLike<number> | null,
+      overrides?: {
+        toolheads?: ToolheadSlot[];
+        projectionFrozen?: boolean;
+        frozenColorRevision?: number;
+      }
+    ) => void
+  >(() => {});
+  const invalidateRef = useRef<() => void>(() => {});
+  const lastSyncedToolheadsRef = useRef<ToolheadSlot[] | null>(null);
+  const lastSyncedDepsSnapshotRef = useRef<{
+    activeTool: Viewport3DProps['activeTool'];
+    aiViewportColorOverride: Viewport3DProps['aiViewportColorOverride'];
+    meshData: EditableMeshData;
+    forceRawFallback: boolean | undefined;
+    projectionFrozen: boolean | undefined;
+    frozenColorRevision: number | undefined;
   } | null>(null);
-  const areaDragPtsRef = useRef<Array<{ x: number; y: number }>>([]);
-  const areaVisBufRef = useRef<ScreenVisibilityBuffer | null>(null);
+
+  // One-shot error loggers for paint / attribute upload / WebGL render / slot mismatch (never kill render loop)
+  const paintFailedRef = useRef(false);
+  const uploadErrorLoggedRef = useRef(false);
+  const renderErrorLoggedRef = useRef(false);
+  const animateErrorLoggedRef = useRef(false);
+  const rafFrameCountRef = useRef(0);
+  const invalidateRenderCountRef = useRef(0);
+  const contextLostRef = useRef(false);
+  const slotMismatchSigRef = useRef<string>('');
+  const perfMetricsRef = useRef<ViewportPerfMetrics>({ paintMs: 0, uploadMs: 0, renderMs: 0 });
+  const lastPerfEmitTimeRef = useRef(0);
+  smartFillFuncsRef.current = { collectSmartFillTriangles, smartFillByAngle };
 
   // Interactive 3D range-point pick state + live CAD axis dimension preview
   const rangeHoverPointRef = useRef<[number, number, number] | null>(null);
   const rangeDimsGroupRef = useRef<THREE.Group | null>(null);
   const modelCenterRef = useRef<THREE.Vector3>(new THREE.Vector3(0, 0, 20));
   const syncRangeDimsRef = useRef<() => void>(() => {});
+  const wireMeshRef = wireframeRef;
 
   // Interactive 3D XY-plate drag state for Transform tool
   const moveDragRef = useRef<{
@@ -482,6 +639,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(container.clientWidth, container.clientHeight);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
+    rendererRef.current = renderer;
+    idRenderTargetRef.current = createAiAssistIdRenderTarget();
     container.appendChild(renderer.domElement);
 
     const controls = new OrbitControls(camera, renderer.domElement);
@@ -676,89 +835,228 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
       return null;
     };
 
-    const applyBrushStrokeAtHit = (hit: THREE.Intersection) => {
-      const p = propsRef.current;
-      if (!strokeWorkingMeshRef.current) {
-        strokeWorkingMeshRef.current = cloneMeshData(p.meshData);
-      }
-      const working = strokeWorkingMeshRef.current;
-      const faceNormals = faceNormalsRef.current;
+    const reportPathError = (
+      source: ViewportRuntimeError['source'],
+      err: unknown
+    ) => {
+      const e = err instanceof Error ? err : new Error(String(err));
+      console.error(`[Viewport3D:${source}]`, e);
+      propsRef.current.onRuntimeError?.({
+        source,
+        message: e.message || String(err),
+        stack: e.stack,
+      });
+    };
 
-      if (p.activeTool === 'triangle' && hit.faceIndex != null) {
-        let targets: number[];
-        if (p.precisionBrushRadius > 0.01 && hit.face) {
-          targets = collectBrushTrianglesBVH(
-            working,
+    const buildSlotStrokeDelta = (
+      changedMap: Map<
+        number,
+        {
+          prevSlot: number;
+          prevManual: number;
+          prevR?: number;
+          prevG?: number;
+          prevB?: number;
+          prevHas?: number;
+        }
+      >
+    ): SlotStrokeDelta => {
+      const p = propsRef?.current;
+      const slots = p?.triangleSlotRef?.current ?? defaultTriangleSlotRef.current;
+      const manualMarks = p?.manualMarksRef?.current ?? defaultManualMarksRef.current;
+      const isFrozen = Boolean(p?.projectionFrozenRef?.current ?? p?.projectionFrozen);
+      const frozenColors = isFrozen ? p?.frozenTriColorsRef?.current ?? null : null;
+      const frozenHas = isFrozen ? p?.frozenTriHasColorRef?.current ?? null : null;
+      const n = changedMap.size;
+      const triIndices = new Uint32Array(n);
+      const prevSlots = new Int8Array(n);
+      const nextSlots = new Int8Array(n);
+      const prevManual = new Uint8Array(n);
+      const nextManual = new Uint8Array(n);
+      const hasFrozen = Boolean(frozenColors && frozenHas);
+      const prevFrozenRgb = hasFrozen ? new Uint8Array(n * 3) : undefined;
+      const nextFrozenRgb = hasFrozen ? new Uint8Array(n * 3) : undefined;
+      const prevFrozenHas = hasFrozen ? new Uint8Array(n) : undefined;
+      const nextFrozenHas = hasFrozen ? new Uint8Array(n) : undefined;
+      let idx = 0;
+      changedMap.forEach((entry, triIdx) => {
+        triIndices[idx] = triIdx;
+        prevSlots[idx] = entry.prevSlot;
+        nextSlots[idx] = triIdx < slots.length ? slots[triIdx] : -1;
+        prevManual[idx] = entry.prevManual;
+        nextManual[idx] = manualMarks.has(triIdx) ? manualMarks.get(triIdx)! : 255;
+        if (hasFrozen && prevFrozenRgb && nextFrozenRgb && prevFrozenHas && nextFrozenHas) {
+          const ro = idx * 3;
+          prevFrozenRgb[ro] = entry.prevR ?? 0;
+          prevFrozenRgb[ro + 1] = entry.prevG ?? 0;
+          prevFrozenRgb[ro + 2] = entry.prevB ?? 0;
+          prevFrozenHas[idx] = entry.prevHas ?? 0;
+          if (triIdx * 3 + 2 < frozenColors!.length && triIdx < frozenHas!.length) {
+            nextFrozenRgb[ro] = frozenColors![triIdx * 3];
+            nextFrozenRgb[ro + 1] = frozenColors![triIdx * 3 + 1];
+            nextFrozenRgb[ro + 2] = frozenColors![triIdx * 3 + 2];
+            nextFrozenHas[idx] = frozenHas![triIdx];
+          }
+        }
+        idx++;
+      });
+      return {
+        triIndices,
+        prevSlots,
+        nextSlots,
+        prevManual,
+        nextManual,
+        prevFrozenRgb,
+        nextFrozenRgb,
+        prevFrozenHas,
+        nextFrozenHas,
+      };
+    };
+
+    const recordAndMutateTriangles = (
+      triIndices: ArrayLike<number>,
+      targetSlot: ToolheadId,
+      targetManual: 0 | 1,
+      eraseToOriginal: boolean,
+      allowedMask: Uint8Array | null,
+      changedMap: Map<
+        number,
+        {
+          prevSlot: number;
+          prevManual: number;
+          prevR?: number;
+          prevG?: number;
+          prevB?: number;
+          prevHas?: number;
+        }
+      > | null
+    ) => {
+      const p = propsRef?.current;
+      if (!p || !p.meshData || !p.meshData.positions) return;
+      const triCount = Math.floor(p.meshData.positions.length / 9);
+      const slots = p.triangleSlotRef?.current;
+      const manualMarks = p.manualMarksRef?.current ?? defaultManualMarksRef.current;
+      const isFrozen = Boolean(p.projectionFrozenRef?.current ?? p.projectionFrozen);
+      const frozenColors = isFrozen ? p.frozenTriColorsRef?.current ?? null : null;
+      const frozenHas = isFrozen ? p.frozenTriHasColorRef?.current ?? null : null;
+      if (!slots || slots.length !== triCount) {
+        return;
+      }
+      const orig = p.meshData.originalToolheads;
+      const filtered: number[] = [];
+      for (let i = 0; i < triIndices.length; i++) {
+        const t = triIndices[i];
+        if (t < 0 || t >= triCount) continue;
+        if (allowedMask && allowedMask[t] === 0) continue;
+        const resolvedSlot = eraseToOriginal
+          ? orig && t < orig.length
+            ? orig[t]
+            : 0
+          : targetSlot;
+        const prevSlot = slots[t];
+        const prevMark = manualMarks.has(t) ? manualMarks.get(t)! : 255;
+        const nextMark = eraseToOriginal ? 255 : resolvedSlot;
+        if (
+          prevSlot !== resolvedSlot ||
+          prevMark !== nextMark ||
+          (targetManual === 1 && prevMark === 255) ||
+          Boolean(frozenColors && frozenHas)
+        ) {
+          if (changedMap && !changedMap.has(t)) {
+            changedMap.set(t, {
+              prevSlot,
+              prevManual: prevMark,
+              prevR: frozenColors && t * 3 + 2 < frozenColors.length ? frozenColors[t * 3] : 0,
+              prevG: frozenColors && t * 3 + 2 < frozenColors.length ? frozenColors[t * 3 + 1] : 0,
+              prevB: frozenColors && t * 3 + 2 < frozenColors.length ? frozenColors[t * 3 + 2] : 0,
+              prevHas: frozenHas && t < frozenHas.length ? frozenHas[t] : 0,
+            });
+          }
+          filtered.push(t);
+        }
+      }
+      if (filtered.length > 0) {
+        if (eraseToOriginal) {
+          p.unmarkTriangles(filtered);
+        } else {
+          p.markTriangles(filtered, targetSlot);
+        }
+      }
+    };
+
+    const applyBrushStrokeAtHit = (hit: THREE.Intersection) => {
+      if (paintFailedRef.current) return;
+      const tStart = performance.now();
+      try {
+        const p = propsRef?.current;
+        if (!p || !p.meshData || !p.meshData.positions) return;
+        const triCount = Math.floor(p.meshData.positions.length / 9);
+        const slots = p.triangleSlotRef?.current;
+        if (!slots || slots.length !== triCount) {
+          return;
+        }
+        const faceNormals = faceNormalsRef.current;
+
+        if (p.activeTool === 'triangle' && hit.faceIndex != null) {
+          let targets: number[];
+          if (p.precisionBrushRadius > 0.01 && hit.face) {
+            targets = collectBrushTrianglesBVH(
+              p.meshData,
+              bvhRef.current,
+              faceNormals,
+              hit.point,
+              hit.face.normal,
+              p.precisionBrushRadius,
+              145,
+              p.selectedModelMask
+            );
+            if (
+              !targets.includes(hit.faceIndex) &&
+              (!p.selectedModelMask || p.selectedModelMask[hit.faceIndex] !== 0)
+            ) {
+              targets.push(hit.faceIndex);
+            }
+          } else {
+            targets =
+              !p.selectedModelMask || p.selectedModelMask[hit.faceIndex] !== 0
+                ? [hit.faceIndex]
+                : [];
+          }
+          const isErase = p.precisionEditMode === 'erase';
+          recordAndMutateTriangles(
+            targets,
+            p.activeToolhead,
+            isErase ? 0 : 1,
+            isErase,
+            p.selectedModelMask,
+            activeStrokeRef.current?.changedMap ?? null
+          );
+        } else if (p.activeTool === 'brush' && hit.face) {
+          const selected = collectBrushTrianglesBVH(
+            p.meshData,
             bvhRef.current,
             faceNormals,
             hit.point,
             hit.face.normal,
-            p.precisionBrushRadius,
-            145,
+            p.brushRadius,
+            p.brushAngleFalloff,
             p.selectedModelMask
           );
-          if (
-            !targets.includes(hit.faceIndex) &&
-            (!p.selectedModelMask || p.selectedModelMask[hit.faceIndex] !== 0)
-          ) {
-            targets.push(hit.faceIndex);
-          }
-        } else {
-          targets =
-            !p.selectedModelMask || p.selectedModelMask[hit.faceIndex] !== 0
-              ? [hit.faceIndex]
-              : [];
+          recordAndMutateTriangles(
+            selected,
+            p.activeToolhead,
+            1,
+            false,
+            p.selectedModelMask,
+            activeStrokeRef.current?.changedMap ?? null
+          );
         }
-        const changedTris = applyPrecisionEditTriangles(
-          working,
-          targets,
-          p.activeToolhead,
-          p.precisionEditMode === 'erase',
-          p.selectedModelMask
-        );
-        if (changedTris.length > 0) {
-          const attr = mainMesh.geometry.getAttribute('aToolhead') as THREE.BufferAttribute;
-          if (attr) {
-            for (let i = 0; i < changedTris.length; i++) {
-              const t = changedTris[i];
-              const v = working.faceToolheads[t];
-              const idx = t * 3;
-              attr.setX(idx, v);
-              attr.setX(idx + 1, v);
-              attr.setX(idx + 2, v);
-            }
-            attr.needsUpdate = true;
-          }
-        }
-        return;
-      }
-
-      if (p.activeTool === 'brush' && hit.face) {
-        const changed = paintSphereBrushBVH(
-          working,
-          bvhRef.current,
-          faceNormals,
-          hit.point,
-          hit.face.normal,
-          p.brushRadius,
-          p.brushAngleFalloff,
-          p.activeToolhead,
-          p.selectedModelMask
-        );
-        if (changed) {
-          const attr = mainMesh.geometry.getAttribute('aToolhead') as THREE.BufferAttribute;
-          if (attr) {
-            const arr = attr.array as Float32Array;
-            const triCount = working.faceToolheads.length;
-            for (let t = 0; t < triCount; t++) {
-              const v = working.faceToolheads[t];
-              arr[t * 3] = v;
-              arr[t * 3 + 1] = v;
-              arr[t * 3 + 2] = v;
-            }
-            attr.needsUpdate = true;
-          }
-        }
+        perfMetricsRef.current.paintMs = performance.now() - tStart;
+      } catch (err) {
+        paintFailedRef.current = true;
+        activeStrokeRef.current = null;
+        isPaintingStrokeRef.current = false;
+        reportPathError('paint', err);
       }
     };
 
@@ -811,36 +1109,14 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
         return;
       }
 
-      // Smart Fill -> By Angle: single click fills by angle threshold; hold & drag selects area and paints on release
-      if (
-        p.activeTool === 'fill' &&
-        p.fillMode === 'angle' &&
-        e.button === 0 &&
-        !e.altKey
-      ) {
-        updatePointer(e);
-        const hit = raycastModelBVH();
-        const rect = renderer.domElement.getBoundingClientRect();
-        const pt = { x: e.clientX - rect.left, y: e.clientY - rect.top };
-        anglePressRef.current = {
-          startX: pt.x,
-          startY: pt.y,
-          isDraggingArea: false,
-          hitFaceIndex: hit && hit.faceIndex != null ? hit.faceIndex : null,
-        };
-        areaDragPtsRef.current = [pt];
-        areaVisBufRef.current = null;
-        controls.enabled = false;
-        return;
-      }
-
       // Right/middle click, Alt+Left, or non-stroke tools (orbit, height, texture) always orbit
       if (
         e.button !== 0 ||
         e.altKey ||
         p.activeTool === 'orbit' ||
         p.activeTool === 'height' ||
-        p.activeTool === 'texture'
+        p.activeTool === 'texture' ||
+        p.activeTool === 'ai-assist'
       ) {
         controls.enabled = true;
         return;
@@ -882,47 +1158,79 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
 
       if (p.activeTool === 'brush' || p.activeTool === 'triangle') {
         isPaintingStrokeRef.current = true;
-        strokeWorkingMeshRef.current = cloneMeshData(p.meshData);
+        activeStrokeRef.current = {
+          tool: p.activeTool,
+          changedMap: new Map(),
+        };
         applyBrushStrokeAtHit(hit);
-      } else if (p.activeTool === 'fill' && hit.faceIndex != null) {
+      } else if (p.activeTool === 'fill' && hit.faceIndex != null && !paintFailedRef.current) {
         if (p.selectedModelMask && p.selectedModelMask[hit.faceIndex] === 0) {
           return;
         }
-        if (!topologyRef.current && p.meshData.positions.length >= 9) {
-          topologyRef.current = analyzeTopology(p.meshData.positions);
-        }
-        if (topologyRef.current) {
-          const working = cloneMeshData(p.meshData);
-          const res = smartFillFuncsRef.current.smartFillByAngle(
-            working,
-            topologyRef.current,
-            faceNormalsRef.current,
-            hit.faceIndex,
-            p.fillAngleThreshold,
-            p.activeToolhead,
-            p.fillMatchColor,
-            p.fillMode,
-            82,
-            bvhRef.current,
-            null,
-            null,
-            p.selectedModelMask
-          );
-          if (res.changed) {
-            const label =
-              p.fillMode === 'part'
-                ? `Smart Fill Part (${res.paintedCount} faces)`
-                : `Smart Fill (${res.paintedCount} faces)`;
-            p.onCommitMesh(working, label);
+        const tFill0 = performance.now();
+        try {
+          if (!topologyRef.current && p.meshData.positions.length >= 9) {
+            topologyRef.current = analyzeTopology(p.meshData.positions);
           }
+          if (topologyRef.current) {
+            const slots = p.triangleSlotRef?.current;
+            const triCount = Math.floor(p.meshData.positions.length / 9);
+            if (!slots || slots.length !== triCount) return;
+            const effFaces = new Uint8Array(triCount);
+            for (let t = 0; t < triCount; t++) {
+              const s = slots[t];
+              effFaces[t] = s >= 0 && s <= 3 ? s : p.meshData.faceToolheads[t] ?? 0;
+            }
+            const meshView: EditableMeshData = {
+              ...p.meshData,
+              faceToolheads: effFaces,
+            };
+            const region = smartFillFuncsRef.current.collectSmartFillTriangles(
+              meshView,
+              topologyRef.current,
+              faceNormalsRef.current,
+              hit.faceIndex,
+              p.fillAngleThreshold,
+              p.fillMatchColor,
+              p.fillMode,
+              82,
+              bvhRef.current,
+              null,
+              null,
+              p.selectedModelMask
+            );
+            const changedMap = new Map<number, { prevSlot: number; prevManual: number }>();
+            recordAndMutateTriangles(
+              region,
+              p.activeToolhead,
+              1,
+              false,
+              p.selectedModelMask,
+              changedMap
+            );
+            perfMetricsRef.current.paintMs = performance.now() - tFill0;
+            if (changedMap.size > 0) {
+              const label =
+                p.fillMode === 'part'
+                  ? `Smart Fill Part (${region.length} faces)`
+                  : `Smart Fill (${region.length} faces)`;
+              p.onCommitSlotStroke(buildSlotStrokeDelta(changedMap), label);
+            }
+          }
+        } catch (err) {
+          paintFailedRef.current = true;
+          reportPathError('paint', err);
         }
       }
     };
 
     const setPreviewTriangles = (triIndices: ArrayLike<number> | null) => {
       lastPreviewCountRef.current = triIndices ? triIndices.length : 0;
-      const attr = mainMesh.geometry.getAttribute('aPreview') as THREE.BufferAttribute | undefined;
-      if (!attr) return;
+      if (!mainMeshRef || !mainMeshRef.current) return;
+      const mesh = mainMeshRef.current;
+      if (!mesh.geometry || !mesh.geometry.attributes) return;
+      const attr = mesh.geometry.getAttribute('aPreview') as THREE.BufferAttribute | undefined;
+      if (!attr || !attr.array) return;
       const arr = attr.array as Float32Array;
       arr.fill(0);
       if (triIndices && triIndices.length > 0) {
@@ -939,81 +1247,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
       attr.needsUpdate = true;
     };
 
-    const collectFromCursorArea = (
-      pts: Array<{ x: number; y: number }>,
-      p: Viewport3DProps,
-      seedFaceIndex: number | null
-    ): Int32Array => {
-      if (pts.length < 2) return new Int32Array(0);
-      const w = Math.max(1, container.clientWidth);
-      const h = Math.max(1, container.clientHeight);
-      camera.updateMatrixWorld();
-      const vp = new THREE.Matrix4().multiplyMatrices(
-        camera.projectionMatrix,
-        camera.matrixWorldInverse
-      );
-      if (!areaVisBufRef.current) {
-        areaVisBufRef.current = buildScreenVisibilityBuffer(
-          p.meshData,
-          vp.elements,
-          w,
-          h,
-          p.hiddenModelMask
-        );
-      }
-      if (seedFaceIndex !== null && !topologyRef.current && p.meshData.positions.length >= 9) {
-        topologyRef.current = analyzeTopology(p.meshData.positions);
-      }
-      const a = pts[0];
-      const b = pts[pts.length - 1];
-      return collectAreaTrianglesInScreenRegion(
-        p.meshData,
-        faceNormalsRef.current,
-        vp.elements,
-        [camera.position.x, camera.position.y, camera.position.z],
-        w,
-        h,
-        {
-          shape: 'box',
-          minX: Math.min(a.x, b.x),
-          minY: Math.min(a.y, b.y),
-          maxX: Math.max(a.x, b.x),
-          maxY: Math.max(a.y, b.y),
-        },
-        {
-          frontFacingOnly: true,
-          occludeHidden: true,
-          visibilityBuffer: areaVisBufRef.current,
-          allowedMask: p.selectedModelMask,
-          hiddenMask: p.hiddenModelMask,
-          seedFaceIndex,
-          topology: topologyRef.current,
-        }
-      );
-    };
-
     const onPointerMove = (e: PointerEvent) => {
       const p = propsRef.current;
-      if (anglePressRef.current) {
-        const press = anglePressRef.current;
-        const rect = renderer.domElement.getBoundingClientRect();
-        const x = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
-        const y = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
-        if (!press.isDraggingArea && Math.hypot(x - press.startX, y - press.startY) >= 5) {
-          press.isDraggingArea = true;
-        }
-        if (press.isDraggingArea) {
-          const pts = [{ x: press.startX, y: press.startY }, { x, y }];
-          areaDragPtsRef.current = pts;
-          setAreaDragPts(pts);
-          const live = collectFromCursorArea(pts, p, press.hitFaceIndex);
-          setPreviewTriangles(live);
-          p.onHoverInfo(
-            `Selecting area: ${live.length.toLocaleString()} tris highlighted — release to paint`
-          );
-        }
-        return;
-      }
       updatePointer(e);
       const hit = raycastModelBVH();
 
@@ -1214,8 +1449,15 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
 
       if (hit) {
         const zStr = hit.point.z.toFixed(1);
+        const slots = p.triangleSlotRef?.current ?? defaultTriangleSlotRef.current;
         const thIdx =
-          hit.faceIndex != null ? p.meshData.faceToolheads[hit.faceIndex] ?? 0 : 0;
+          hit.faceIndex != null && hit.faceIndex < slots.length
+            ? slots[hit.faceIndex] >= 0
+              ? slots[hit.faceIndex]
+              : p.meshData.faceToolheads[hit.faceIndex] ?? 0
+            : hit.faceIndex != null
+              ? p.meshData.faceToolheads[hit.faceIndex] ?? 0
+              : 0;
         const partId =
           hit.faceIndex != null &&
           p.meshData.faceParts &&
@@ -1270,66 +1512,6 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
 
     const onPointerUp = () => {
       controls.enabled = true;
-      if (anglePressRef.current) {
-        const press = anglePressRef.current;
-        anglePressRef.current = null;
-        const pts = areaDragPtsRef.current;
-        areaDragPtsRef.current = [];
-        setAreaDragPts([]);
-        lastPreviewFaceRef.current = '';
-        setPreviewTriangles(null);
-        const p = propsRef.current;
-        p.onHoverInfo(null);
-
-        if (press.isDraggingArea && pts.length >= 2) {
-          const selected = collectFromCursorArea(pts, p, press.hitFaceIndex);
-          areaVisBufRef.current = null;
-          if (selected.length > 0) {
-            const working = cloneMeshData(p.meshData);
-            const res = applyToolheadToTriangles(
-              working,
-              selected,
-              p.activeToolhead,
-              p.selectedModelMask
-            );
-            if (res.changed) {
-              p.onCommitMesh(working, `Smart Fill Area (${res.paintedCount} faces)`);
-            }
-          }
-        } else {
-          areaVisBufRef.current = null;
-          if (
-            press.hitFaceIndex !== null &&
-            (!p.selectedModelMask || p.selectedModelMask[press.hitFaceIndex] !== 0)
-          ) {
-            if (!topologyRef.current && p.meshData.positions.length >= 9) {
-              topologyRef.current = analyzeTopology(p.meshData.positions);
-            }
-            if (topologyRef.current) {
-              const working = cloneMeshData(p.meshData);
-              const res = smartFillFuncsRef.current.smartFillByAngle(
-                working,
-                topologyRef.current,
-                faceNormalsRef.current,
-                press.hitFaceIndex,
-                p.fillAngleThreshold,
-                p.activeToolhead,
-                p.fillMatchColor,
-                p.fillMode,
-                82,
-                bvhRef.current,
-                null,
-                null,
-                p.selectedModelMask
-              );
-              if (res.changed) {
-                p.onCommitMesh(working, `Smart Fill (${res.paintedCount} faces)`);
-              }
-            }
-          }
-        }
-        return;
-      }
       if (moveDragRef.current) {
         const drag = moveDragRef.current;
         moveDragRef.current = null;
@@ -1356,24 +1538,41 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
         return;
       }
 
-      if (isPaintingStrokeRef.current && strokeWorkingMeshRef.current) {
+      if (isPaintingStrokeRef.current) {
         isPaintingStrokeRef.current = false;
-        const committed = strokeWorkingMeshRef.current;
-        strokeWorkingMeshRef.current = null;
+        const stroke = activeStrokeRef.current;
+        activeStrokeRef.current = null;
         const p = propsRef.current;
-        const label =
-          p.activeTool === 'triangle'
-            ? p.precisionEditMode === 'erase'
-              ? 'Precision Edit Erase'
-              : 'Precision Edit Paint'
-            : 'Brush Paint';
-        p.onCommitMesh(committed, label);
+        if (stroke && stroke.changedMap.size > 0) {
+          const label =
+            p.activeTool === 'triangle'
+              ? p.precisionEditMode === 'erase'
+                ? 'Precision Edit Erase'
+                : 'Precision Edit Paint'
+              : 'Brush Paint';
+          p.onCommitSlotStroke(buildSlotStrokeDelta(stroke.changedMap), label);
+          p.onPerfMetrics?.({ ...perfMetricsRef.current });
+        }
       }
     };
 
     const dom = renderer.domElement;
+    const onWebglContextLost = (e: Event) => {
+      e.preventDefault();
+      contextLostRef.current = true;
+      const msg = 'Viewport error: WebGL context lost (GPU memory limit or driver reset)';
+      console.error('[Viewport3D] WebGL context lost during rendering');
+      propsRef.current.onPipelineStatusError?.(msg);
+      reportPathError('render', new Error(msg));
+    };
+    const onWebglContextRestored = () => {
+      contextLostRef.current = false;
+      fullUploadNeededRef.current = true;
+      localPushColoursRef.current(null);
+    };
+    dom.addEventListener('webglcontextlost', onWebglContextLost);
+    dom.addEventListener('webglcontextrestored', onWebglContextRestored);
     const onPointerLeave = () => {
-      if (anglePressRef.current) return;
       lastPreviewFaceRef.current = 'cleared';
       setPreviewTriangles(null);
       if (shaderMatRef.current) {
@@ -1386,36 +1585,620 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
 
+    let isMounted = true;
+    let rafId = 0;
+    let invalidateRafId = 0;
+    let needsRender = false;
+    let lastQuatCheck = 0;
+
+    const clamp01 = (v: number): number => (Number.isFinite(v) ? (v < 0 ? 0 : v > 1 ? 1 : v) : 0);
+
+    const invalidate = () => {
+      if (!isMounted || !rendererRef?.current || !sceneRef?.current || !cameraRef?.current) return;
+      needsRender = true;
+      if (!invalidateRafId) {
+        invalidateRafId = requestAnimationFrame(() => {
+          invalidateRafId = 0;
+          try {
+            if (!isMounted || !needsRender) return;
+            if (!rendererRef?.current || !sceneRef?.current || !cameraRef?.current) {
+              return;
+            }
+            needsRender = false;
+            const tRen0 = performance.now();
+            rendererRef.current.render(sceneRef.current, cameraRef.current);
+            invalidateRenderCountRef.current += 1;
+            if (perfMetricsRef?.current) {
+              perfMetricsRef.current.renderMs = performance.now() - tRen0;
+            }
+          } catch (err) {
+            if (!renderErrorLoggedRef.current) {
+              renderErrorLoggedRef.current = true;
+              const e = err instanceof Error ? err : new Error(String(err));
+              console.error('[Viewport3D:invalidate]', e.message, e.stack ?? e);
+              reportPathError('render', e);
+            }
+          }
+        });
+      }
+    };
+    invalidateRef.current = invalidate;
+
+    const pushColoursToMesh = (
+      explicitTris?: ArrayLike<number> | null,
+      overrides?: {
+        toolheads?: ToolheadSlot[];
+        projectionFrozen?: boolean;
+        frozenColorRevision?: number;
+      }
+    ) => {
+      const logDebug = (trianglesWritten: number, needsUpdateSet: boolean, reason?: string) => {
+        if ((window as unknown as Record<string, unknown>).__SBS_DEBUG_PUSH_COLOURS__) {
+          console.log(
+            `[pushColoursToMesh] trianglesWritten=${trianglesWritten} needsUpdate=${needsUpdateSet}${
+              reason ? ` (${reason})` : ''
+            }`
+          );
+        }
+      };
+
+      try {
+        if (!mainMeshRef || !mainMeshRef.current) {
+          logDebug(0, false, 'no-mesh');
+          return;
+        }
+        const mainMesh = mainMeshRef.current;
+        if (!mainMesh.geometry || !mainMesh.geometry.attributes) {
+          logDebug(0, false, 'no-geometry');
+          return;
+        }
+        if (!shaderMatRef || !shaderMatRef.current) {
+          logDebug(0, false, 'no-shader');
+          return;
+        }
+        const mat = shaderMatRef.current;
+
+        const p = propsRef?.current;
+        if (!p || !p.meshData || !p.meshData.positions) {
+          logDebug(0, false, 'no-meshData');
+          return;
+        }
+        const triCount = Math.floor(p.meshData.positions.length / 9);
+        if (triCount <= 0 || !mainMesh.geometry.attributes.position) {
+          uploadDirtyRef.current = false;
+          fullUploadNeededRef.current = false;
+          dirtyTrisRef.current.length = 0;
+          logDebug(0, false, 'empty-mesh');
+          return;
+        }
+
+        const effectiveToolheads = overrides?.toolheads ?? p.toolheadsRef?.current ?? p.toolheads;
+        updateShaderPalette(mat, effectiveToolheads);
+        setShaderLivePreviewColor(mat, null);
+
+        const slots = p.triangleSlotRef?.current ?? null;
+        if (!slots) {
+          logDebug(0, false, 'no-slots');
+          return;
+        }
+        const manualMarks = p.manualMarksRef?.current ?? defaultManualMarksRef.current;
+        const manual = p.triangleManualRef?.current ?? null;
+        const slotCheck = validateTriangleSlotLength(slots, triCount, 'upload');
+        const isForcedRaw = Boolean(p.forceRawFallback || !slotCheck.valid);
+
+        if (!p.forceRawFallback && !slotCheck.valid) {
+          const sig = `${slots.length}:${triCount}`;
+          if (slotMismatchSigRef.current !== sig) {
+            slotMismatchSigRef.current = sig;
+            console.error(slotCheck.error);
+            p.onRuntimeError?.({
+              source: 'slot-mismatch',
+              message: slotCheck.error!,
+              stack: new Error(slotCheck.error).stack,
+            });
+          }
+        } else if (slotCheck.valid) {
+          slotMismatchSigRef.current = '';
+        }
+
+        // Write exclusively in-place into the existing Float32Array (itemSize=3, length=triCount*9); never reallocate or re-add
+        const customAttr =
+          (mainMesh.geometry.getAttribute('aCustomTriColor') as THREE.BufferAttribute | undefined) ??
+          customColorAttrRef.current ??
+          null;
+        const toolheadAttr = mainMesh.geometry.getAttribute('aToolhead') as THREE.BufferAttribute | undefined;
+        const hlAttr =
+          (mainMesh.geometry.getAttribute('aClusterHighlight') as THREE.BufferAttribute | undefined) ??
+          hlAttrRef.current ??
+          null;
+
+        const override = p.aiViewportColorOverride ?? null;
+        const mode = override?.mode ?? 'toolheads';
+        const projectionData = override?.projectionData ?? null;
+        const showUnassigned = override?.showUnassigned ?? false;
+        const triCluster = override?.triCluster ?? null;
+        const highlightedCluster = override?.highlightedCluster ?? null;
+
+        if (isForcedRaw) {
+          mat.uniforms.uForceRaw.value = 1;
+          mat.uniforms.uUseCustomTriColor.value = 0;
+          uploadDirtyRef.current = false;
+          fullUploadNeededRef.current = false;
+          dirtyTrisRef.current.length = 0;
+          invalidate();
+          logDebug(0, false, 'forced-raw');
+          return;
+        }
+
+        const isRawModeToggle = Boolean(
+          p.activeTool === 'ai-assist' && override && mode === 'raw' && !showUnassigned
+        );
+        mat.uniforms.uForceRaw.value = isRawModeToggle ? 1 : 0;
+
+        const hasModelSlots = Boolean(slots && slots.length === triCount);
+        const hasManual = Boolean(manual && manual.length === triCount);
+        const triToolheads = hasModelSlots ? slots : override?.triToolheads ?? null;
+        const isFrozen =
+          overrides?.projectionFrozen ??
+          Boolean(p.projectionFrozenRef?.current ?? p.projectionFrozen);
+        const frozenColors = isFrozen ? p.frozenTriColorsRef?.current ?? null : null;
+        const frozenHas = isFrozen ? p.frozenTriHasColorRef?.current ?? null : null;
+        const hasFrozenArray = Boolean(
+          isFrozen &&
+            frozenColors &&
+            frozenColors.length === triCount * 3 &&
+            frozenHas &&
+            frozenHas.length === triCount
+        );
+
+        if (!override && !hasModelSlots && !hasFrozenArray) {
+          mat.uniforms.uUseCustomTriColor.value = 0;
+          if (hlAttr && hlAttr.array instanceof Float32Array && fullUploadNeededRef.current) {
+            hlAttr.array.fill(0);
+            hlAttr.clearUpdateRanges();
+            hlAttr.needsUpdate = true;
+          }
+          uploadDirtyRef.current = false;
+          fullUploadNeededRef.current = false;
+          dirtyTrisRef.current.length = 0;
+          invalidate();
+          logDebug(0, false, 'no-color-source');
+          return;
+        }
+
+        const useCustom = hasFrozenArray
+          ? true
+          : override
+            ? Boolean(projectionData && projectionData.totalTriangles === triCount)
+            : hasModelSlots;
+        mat.uniforms.uUseCustomTriColor.value = useCustom ? 1 : 0;
+
+        let writtenCount = 0;
+        let needsUpdateSet = false;
+
+        if (
+          useCustom &&
+          customAttr &&
+          customAttr.itemSize === 3 &&
+          customAttr.array instanceof Float32Array &&
+          customAttr.array.length === triCount * 9
+        ) {
+          const dst = customAttr.array;
+          const thArr =
+            toolheadAttr &&
+            toolheadAttr.itemSize === 1 &&
+            toolheadAttr.array instanceof Float32Array &&
+            toolheadAttr.array.length === triCount * 3
+              ? toolheadAttr.array
+              : null;
+
+          // Precompute safe clamped linear RGB triplets once outside triangle loop (zero allocations per tri)
+          const cTmp = new THREE.Color();
+          const slotRgb: Array<[number, number, number]> = effectiveToolheads.map((sl) => {
+            safeSetHexToThreeColor(cTmp, sl?.color);
+            return [clamp01(cTmp.r), clamp01(cTmp.g), clamp01(cTmp.b)];
+          });
+          safeSetHexToThreeColor(cTmp, '#ff00ff');
+          const magR = clamp01(cTmp.r), magG = clamp01(cTmp.g), magB = clamp01(cTmp.b);
+          safeSetHexToThreeColor(cTmp, '#cbd5e1');
+          const neutR = clamp01(cTmp.r), neutG = clamp01(cTmp.g), neutB = clamp01(cTmp.b);
+          const useAiProjection = Boolean(
+            override && projectionData && p.activeTool === 'ai-assist'
+          );
+          const hasMapManual = manualMarks.size > 0;
+
+          const writeTriColor = (t: number) => {
+            let r = neutR;
+            let g = neutG;
+            let b = neutB;
+            const manualMapSlot = hasMapManual ? manualMarks.get(t) : undefined;
+            const isManualTri = manualMapSlot !== undefined || (hasManual && manual![t] === 1);
+            const rawSlot = triToolheads && triToolheads.length === triCount ? triToolheads[t] : -1;
+            const manualSlot =
+              manualMapSlot !== undefined
+                ? manualMapSlot
+                : rawSlot >= 0 && rawSlot <= 3
+                  ? rawSlot
+                  : 0;
+            const slotIdx = isManualTri ? manualSlot : rawSlot;
+
+            if (hasFrozenArray) {
+              if (frozenHas![t] === 1) {
+                const fo = t * 3;
+                const fr = Math.max(0, Math.min(255, Math.round(frozenColors![fo]) || 0));
+                const fg = Math.max(0, Math.min(255, Math.round(frozenColors![fo + 1]) || 0));
+                const fb = Math.max(0, Math.min(255, Math.round(frozenColors![fo + 2]) || 0));
+                r = SRGB_TO_LINEAR_LUT[fr];
+                g = SRGB_TO_LINEAR_LUT[fg];
+                b = SRGB_TO_LINEAR_LUT[fb];
+              }
+            } else if (useAiProjection && projectionData) {
+              if (isManualTri && slotIdx >= 0 && slotIdx <= 3 && slotRgb[slotIdx]) {
+                const sc = slotRgb[slotIdx];
+                r = sc[0]; g = sc[1]; b = sc[2];
+              } else {
+                const isPreFillUnassigned = projectionData.rawAssigned[t] === 0;
+                if (showUnassigned && isPreFillUnassigned) {
+                  r = magR; g = magG; b = magB;
+                } else if (slotIdx >= 0 && slotIdx <= 3 && slotRgb[slotIdx]) {
+                  const sc = slotRgb[slotIdx];
+                  r = sc[0]; g = sc[1]; b = sc[2];
+                }
+              }
+            } else if (triToolheads && triToolheads.length === triCount) {
+              const fbSlot = p.meshData.faceToolheads[t] ?? 0;
+              const resolved =
+                slotIdx >= 0 && slotIdx <= 3 && slotRgb[slotIdx]
+                  ? slotRgb[slotIdx]
+                  : slotRgb[fbSlot >= 0 && fbSlot <= 3 ? fbSlot : 0];
+              if (resolved) {
+                r = resolved[0]; g = resolved[1]; b = resolved[2];
+              }
+            }
+
+            const cr = clamp01(r);
+            const cg = clamp01(g);
+            const cb = clamp01(b);
+            const base = t * 9;
+            dst[base] = cr; dst[base + 1] = cg; dst[base + 2] = cb;
+            dst[base + 3] = cr; dst[base + 4] = cg; dst[base + 5] = cb;
+            dst[base + 6] = cr; dst[base + 7] = cg; dst[base + 8] = cb;
+            if (thArr) {
+              const rawTh = slotIdx >= 0 && slotIdx <= 3 ? slotIdx : p.meshData.faceToolheads[t] ?? 0;
+              const thVal = Number.isFinite(rawTh) ? Math.max(0, Math.min(3, rawTh)) : 0;
+              const to = t * 3;
+              thArr[to] = thVal;
+              thArr[to + 1] = thVal;
+              thArr[to + 2] = thVal;
+            }
+          };
+
+          const hasPartialExplicit = Boolean(explicitTris && explicitTris.length > 0);
+          const doFullUpload =
+            (!hasPartialExplicit && explicitTris === undefined && fullUploadNeededRef.current) ||
+            explicitTris === null ||
+            (explicitTris === undefined && dirtyTrisRef.current.length === 0);
+
+          if (doFullUpload) {
+            for (let t = 0; t < triCount; t++) {
+              writeTriColor(t);
+            }
+            customAttr.clearUpdateRanges();
+            customAttr.needsUpdate = true;
+            if (toolheadAttr) {
+              toolheadAttr.clearUpdateRanges();
+              toolheadAttr.needsUpdate = true;
+            }
+            writtenCount = triCount;
+            needsUpdateSet = true;
+            if (overrides?.toolheads) {
+              lastSyncedToolheadsRef.current = overrides.toolheads;
+              lastSyncedDepsSnapshotRef.current = {
+                activeTool: p.activeTool,
+                aiViewportColorOverride: p.aiViewportColorOverride,
+                meshData: p.meshData,
+                forceRawFallback: p.forceRawFallback,
+                projectionFrozen: isFrozen,
+                frozenColorRevision: overrides?.frozenColorRevision ?? p.frozenColorRevision,
+              };
+            } else {
+              lastSyncedToolheadsRef.current = null;
+              lastSyncedDepsSnapshotRef.current = null;
+            }
+          } else {
+            const list = hasPartialExplicit ? explicitTris! : dirtyTrisRef.current;
+            let minTri = triCount;
+            let maxTri = -1;
+            for (let i = 0; i < list.length; i++) {
+              const t = list[i];
+              if (t < 0 || t >= triCount) continue;
+              writeTriColor(t);
+              writtenCount++;
+              if (t < minTri) minTri = t;
+              if (t > maxTri) maxTri = t;
+            }
+            if (maxTri >= minTri) {
+              const startIdx = minTri * 9;
+              const spanLen = Math.min(dst.length - startIdx, (maxTri - minTri + 1) * 9);
+              customAttr.clearUpdateRanges();
+              if (spanLen > 0) {
+                customAttr.addUpdateRange(startIdx, spanLen);
+              }
+              customAttr.needsUpdate = true;
+              if (toolheadAttr && thArr) {
+                const thStart = minTri * 3;
+                const thSpan = Math.min(thArr.length - thStart, (maxTri - minTri + 1) * 3);
+                toolheadAttr.clearUpdateRanges();
+                if (thSpan > 0) {
+                  toolheadAttr.addUpdateRange(thStart, thSpan);
+                }
+                toolheadAttr.needsUpdate = true;
+              }
+              needsUpdateSet = true;
+            }
+          }
+        }
+
+        if (
+          hlAttr &&
+          hlAttr.array instanceof Float32Array &&
+          hlAttr.array.length === triCount * 3 &&
+          (fullUploadNeededRef.current || explicitTris === null)
+        ) {
+          const hlArr = hlAttr.array;
+          if (
+            override &&
+            highlightedCluster !== null &&
+            highlightedCluster !== undefined &&
+            triCluster &&
+            triCluster.length === triCount
+          ) {
+            for (let t = 0; t < triCount; t++) {
+              const val = triCluster[t] === highlightedCluster ? 1.0 : 0.0;
+              hlArr[t * 3] = val;
+              hlArr[t * 3 + 1] = val;
+              hlArr[t * 3 + 2] = val;
+            }
+          } else {
+            hlArr.fill(0);
+          }
+          hlAttr.clearUpdateRanges();
+          hlAttr.needsUpdate = true;
+        }
+
+        uploadDirtyRef.current = false;
+        fullUploadNeededRef.current = false;
+        dirtyTrisRef.current.length = 0;
+        invalidate();
+        logDebug(writtenCount, needsUpdateSet);
+      } catch (err) {
+        uploadDirtyRef.current = false;
+        fullUploadNeededRef.current = false;
+        dirtyTrisRef.current.length = 0;
+        if (!uploadErrorLoggedRef.current) {
+          uploadErrorLoggedRef.current = true;
+          const e = err instanceof Error ? err : new Error(String(err));
+          console.error('[Viewport3D:pushColoursToMesh]', e.message, e.stack ?? e);
+          reportPathError('upload', e);
+        }
+        logDebug(0, false, 'error');
+      }
+    };
+
+    const validatePipelineMesh = (context: string): { valid: boolean; reason?: string } => {
+      const scene = sceneRef.current;
+      const mainMesh = mainMeshRef.current;
+      const p = propsRef.current;
+      const triCount = Math.floor((p?.meshData?.positions?.length ?? 0) / 9);
+      const inScene = Boolean(
+        scene &&
+          mainMesh &&
+          mainMesh.parent === scene &&
+          scene.children.includes(mainMesh) &&
+          mainMesh.visible
+      );
+      const geo = mainMesh?.geometry ?? null;
+      const colorAttr =
+        (geo?.getAttribute('color') as THREE.BufferAttribute | undefined) ??
+        (geo?.getAttribute('aCustomTriColor') as THREE.BufferAttribute | undefined) ??
+        null;
+      const hasColorAttr = Boolean(colorAttr && colorAttr.array instanceof Float32Array);
+      const expectedVec3Count = triCount * 3;
+      const actualVec3Count = colorAttr ? colorAttr.count : 0;
+      const arrayLen = colorAttr?.array?.length ?? 0;
+      const lengthMatches = Boolean(
+        colorAttr &&
+          colorAttr.itemSize === 3 &&
+          actualVec3Count === expectedVec3Count &&
+          arrayLen === triCount * 9
+      );
+
+      let nonZeroEntries = 0;
+      if (hasColorAttr && colorAttr && colorAttr.array instanceof Float32Array) {
+        const arr = colorAttr.array;
+        for (let i = 0; i + 2 < arr.length; i += 3) {
+          if (arr[i] > 0 || arr[i + 1] > 0 || arr[i + 2] > 0) {
+            nonZeroEntries++;
+          }
+        }
+      }
+
+      const worldPos = new THREE.Vector3();
+      if (mainMesh) {
+        mainMesh.updateWorldMatrix(true, false);
+        mainMesh.getWorldPosition(worldPos);
+      }
+      if (geo && !geo.boundingSphere) {
+        geo.computeBoundingSphere();
+      }
+      const bsRadius = geo?.boundingSphere?.radius ?? 0;
+
+      const issues: string[] = [];
+      if (contextLostRef.current) issues.push('WebGL context lost');
+      if (!inScene) issues.push('mesh is not in the scene');
+      if (!hasColorAttr) issues.push('geometry.attributes.color missing');
+      else if (!lengthMatches) {
+        issues.push(
+          `color attribute count ${actualVec3Count} (arrayLen=${arrayLen}) does not match expected ${expectedVec3Count} vec3s`
+        );
+      }
+      if (triCount > 0 && nonZeroEntries === 0) {
+        issues.push('colour array is all zeros');
+      }
+      if (triCount > 0 && (!Number.isFinite(bsRadius) || bsRadius <= 0)) {
+        issues.push(`invalid bounding sphere radius (${bsRadius})`);
+      }
+
+      const summary =
+        `[mesh-validate:${context}] inScene=${inScene} hasColorAttr=${hasColorAttr} ` +
+        `colorVec3Count=${actualVec3Count}/${expectedVec3Count} arrayLen=${arrayLen} ` +
+        `nonZero=${nonZeroEntries} worldPos=(${worldPos.x.toFixed(2)},${worldPos.y.toFixed(2)},${worldPos.z.toFixed(2)}) ` +
+        `boundingRadius=${bsRadius.toFixed(2)}`;
+
+      if (issues.length > 0) {
+        const reason = issues.join('; ');
+        console.error(`${summary} | ERROR: ${reason}`);
+        propsRef.current?.onPipelineStatusError?.(`Viewport error: ${reason}`);
+        return { valid: false, reason };
+      }
+
+      console.log(summary);
+      return { valid: true };
+    };
+
+    localPushColoursRef.current = pushColoursToMesh;
+    if (pushColoursToMeshRef) {
+      pushColoursToMeshRef.current = pushColoursToMesh;
+    }
+    if (livePalettePreviewRef) {
+      livePalettePreviewRef.current = (slotIndex: number | null, hex?: string) => {
+        const mat = shaderMatRef?.current;
+        if (!mat) return;
+        if (slotIndex !== null && mat.uniforms.uForceRaw.value >= 0.5) {
+          return;
+        }
+        setShaderLivePreviewColor(mat, slotIndex, hex);
+        invalidate();
+      };
+    }
+    if (validatePipelineMeshRef) {
+      validatePipelineMeshRef.current = validatePipelineMesh;
+    }
+
+    const flushDirtyAttributes = () => pushColoursToMesh();
+
     const onResize = () => {
-      if (!container) return;
-      const w = container.clientWidth;
-      const h = Math.max(1, container.clientHeight);
-      camera.aspect = w / h;
-      camera.updateProjectionMatrix();
-      renderer.setSize(w, h);
+      try {
+        if (!container || !rendererRef?.current || !cameraRef?.current || !sceneRef?.current) return;
+        const w = container.clientWidth;
+        const h = Math.max(1, container.clientHeight);
+        cameraRef.current.aspect = w / h;
+        cameraRef.current.updateProjectionMatrix();
+        rendererRef.current.setSize(w, h);
+        uploadDirtyRef.current = Boolean(
+          mainMeshRef?.current?.geometry?.attributes?.position
+        );
+        rendererRef.current.render(sceneRef.current, cameraRef.current);
+      } catch (err) {
+        if (!renderErrorLoggedRef.current) {
+          renderErrorLoggedRef.current = true;
+          const e = err instanceof Error ? err : new Error(String(err));
+          console.error('[Viewport3D:resize]', e.message, e.stack ?? e);
+          reportPathError('render', e);
+        }
+      }
     };
     const resizeObserver = new ResizeObserver(onResize);
     resizeObserver.observe(container);
 
-    let rafId = 0;
-    let lastQuatCheck = 0;
     const animate = (now: number) => {
-      rafId = requestAnimationFrame(animate);
-      controls.update();
-      if (shaderMatRef.current) {
-        shaderMatRef.current.uniforms.uTime.value = now * 0.001;
+      if (!isMounted) {
+        rafId = 0;
+        return;
       }
-      if (now - lastQuatCheck > 40) {
-        lastQuatCheck = now;
-        setCamQuat(camera.quaternion.clone());
+      try {
+        rafFrameCountRef.current += 1;
+        if (!rendererRef?.current || !rendererRef.current.domElement?.isConnected) return;
+        if (!mainMeshRef || !mainMeshRef.current) return;
+        const mesh = mainMeshRef.current;
+        if (!mesh.geometry || !mesh.geometry.attributes) return;
+
+        if (controlsRef?.current) {
+          controlsRef.current.update();
+        }
+        if (shaderMatRef?.current?.uniforms?.uTime) {
+          shaderMatRef.current.uniforms.uTime.value = now * 0.001;
+        }
+
+        if (uploadDirtyRef?.current) {
+          const tUp0 = performance.now();
+          flushDirtyAttributes();
+          if (perfMetricsRef?.current) {
+            perfMetricsRef.current.uploadMs = performance.now() - tUp0;
+          }
+        }
+
+        if (now - lastQuatCheck > 40 && cameraRef?.current) {
+          lastQuatCheck = now;
+          setCamQuat(cameraRef.current.quaternion.clone());
+        }
+
+        if (rendererRef?.current && sceneRef?.current && cameraRef?.current) {
+          needsRender = false;
+          const tRen0 = performance.now();
+          rendererRef.current.render(sceneRef.current, cameraRef.current);
+          if (perfMetricsRef?.current) {
+            perfMetricsRef.current.renderMs = performance.now() - tRen0;
+          }
+        }
+
+        if (lastPerfEmitTimeRef && perfMetricsRef?.current && now - lastPerfEmitTimeRef.current >= 220) {
+          lastPerfEmitTimeRef.current = now;
+          propsRef?.current?.onPerfMetrics?.({ ...perfMetricsRef.current });
+        }
+      } catch (err) {
+        if (!animateErrorLoggedRef.current) {
+          animateErrorLoggedRef.current = true;
+          const e = err instanceof Error ? err : new Error(String(err));
+          console.error('[Viewport3D:animate]', e.message, e.stack ?? e);
+          reportPathError('render', e);
+        }
+      } finally {
+        if (isMounted && rendererRef?.current && rendererRef.current.domElement?.isConnected) {
+          rafId = requestAnimationFrame(animate);
+        } else {
+          rafId = 0;
+        }
       }
-      renderer.render(scene, camera);
     };
-    rafId = requestAnimationFrame(animate);
+    if (renderer.domElement.isConnected && containerRef.current) {
+      rafId = requestAnimationFrame(animate);
+    }
 
     return () => {
-      cancelAnimationFrame(rafId);
+      isMounted = false;
+      invalidateRef.current = () => {};
+      localPushColoursRef.current = () => {};
+      if (pushColoursToMeshRef) {
+        pushColoursToMeshRef.current = null;
+      }
+      if (livePalettePreviewRef) {
+        livePalettePreviewRef.current = null;
+      }
+      if (validatePipelineMeshRef) {
+        validatePipelineMeshRef.current = null;
+      }
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (invalidateRafId) {
+        cancelAnimationFrame(invalidateRafId);
+        invalidateRafId = 0;
+      }
       resizeObserver.disconnect();
+      dom.removeEventListener('webglcontextlost', onWebglContextLost);
+      dom.removeEventListener('webglcontextrestored', onWebglContextRestored);
       dom.removeEventListener('pointerdown', onPointerDown);
       dom.removeEventListener('pointerleave', onPointerLeave);
       window.removeEventListener('pointermove', onPointerMove);
@@ -1431,51 +2214,203 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
       if (rangeDimsGroupRef.current) {
         disposeGroupChildren(rangeDimsGroupRef.current);
       }
+      if (idRenderTargetRef.current) {
+        idRenderTargetRef.current.dispose();
+        idRenderTargetRef.current = null;
+      }
       secMat.dispose();
       renderer.dispose();
+      rendererRef.current = null;
       if (dom.parentElement === container) {
         container.removeChild(dom);
       }
     };
   }, []);
 
-  // Rebuild Geometry + BVH when positions change; fast in-place attribute update on paint-only commits
+  // Rebuild Geometry + BVH when positions change; keep persistent material & persistent aCustomTriColor attribute
   useEffect(() => {
+    if (!mainMeshRef || !mainMeshRef.current || !wireframeRef || !wireframeRef.current) return;
     const mainMesh = mainMeshRef.current;
     const wireMesh = wireframeRef.current;
-    if (!mainMesh || !wireMesh) return;
 
     lastPreviewFaceRef.current = '';
     lastPreviewCountRef.current = 0;
 
-    if (prevPositionsRef.current === meshData.positions && mainMesh.geometry.getAttribute('aToolhead')) {
-      const attr = mainMesh.geometry.getAttribute('aToolhead') as THREE.BufferAttribute;
-      const arr = attr.array as Float32Array;
-      const triCount = meshData.faceToolheads.length;
-      for (let t = 0; t < triCount; t++) {
-        const v = meshData.faceToolheads[t];
-        arr[t * 3] = v;
-        arr[t * 3 + 1] = v;
-        arr[t * 3 + 2] = v;
-      }
-      attr.needsUpdate = true;
+    if (!meshData || !meshData.positions || meshData.positions.length < 9) {
+      prevPositionsRef.current = meshData?.positions ?? null;
+      topologyRef.current = null;
+      bvhRef.current = null;
+      faceNormalsRef.current = new Float32Array(0);
+      customColorAttrRef.current = null;
+      hlAttrRef.current = null;
+      uploadDirtyRef.current = false;
+      fullUploadNeededRef.current = false;
+      dirtyTrisRef.current.length = 0;
+      const oldGeo = mainMesh.geometry;
+      mainMesh.geometry = new THREE.BufferGeometry();
+      oldGeo?.dispose();
+      const oldWire = wireMesh.geometry;
+      wireMesh.geometry = new THREE.BufferGeometry();
+      oldWire?.dispose();
+      invalidateRef.current();
+      return;
+    }
+
+    if (
+      prevPositionsRef.current === meshData.positions &&
+      mainMesh.geometry?.attributes &&
+      mainMesh.geometry.getAttribute('aToolhead')
+    ) {
+      fullUploadNeededRef.current = true;
+      localPushColoursRef.current(null);
       return;
     }
 
     prevPositionsRef.current = meshData.positions;
     topologyRef.current = null;
 
+    const triCount = Math.floor(meshData.positions.length / 9);
+    const existingGeo = mainMesh.geometry;
+    const existingPosAttr = existingGeo?.getAttribute('position') as THREE.BufferAttribute | undefined;
+    const existingNormAttr = existingGeo?.getAttribute('normal') as THREE.BufferAttribute | undefined;
+    const existingOverhangAttr = existingGeo?.getAttribute('aOverhang') as THREE.BufferAttribute | undefined;
+    const existingColorAttr =
+      (existingGeo?.getAttribute('aCustomTriColor') as THREE.BufferAttribute | undefined) ??
+      customColorAttrRef.current ??
+      null;
+
+    // Keep the exact same mesh & BufferGeometry on transforms / same-triCount updates; mutate in place without disposing
+    if (
+      triCount > 0 &&
+      existingGeo &&
+      existingPosAttr &&
+      existingPosAttr.array instanceof Float32Array &&
+      existingPosAttr.array.length === triCount * 9 &&
+      existingNormAttr &&
+      existingNormAttr.array instanceof Float32Array &&
+      existingNormAttr.array.length === triCount * 9 &&
+      existingColorAttr &&
+      existingColorAttr.itemSize === 3 &&
+      existingColorAttr.array instanceof Float32Array &&
+      existingColorAttr.array.length === triCount * 9
+    ) {
+      existingPosAttr.array.set(meshData.positions);
+      existingPosAttr.needsUpdate = true;
+
+      const faceNormals = computePerTriangleNormals(meshData.positions);
+      const normDst = existingNormAttr.array;
+      const ohDst =
+        existingOverhangAttr &&
+        existingOverhangAttr.array instanceof Float32Array &&
+        existingOverhangAttr.array.length === triCount * 3
+          ? existingOverhangAttr.array
+          : null;
+      let minZ = Infinity;
+      for (let i = 2; i < meshData.positions.length; i += 3) {
+        if (meshData.positions[i] < minZ) minZ = meshData.positions[i];
+      }
+      const sinThreshold = Math.sin((SNAPMAKER_U1.overhangThresholdDeg * Math.PI) / 180);
+
+      for (let t = 0; t < triCount; t++) {
+        const nx = faceNormals[t * 3];
+        const ny = faceNormals[t * 3 + 1];
+        const nz = faceNormals[t * 3 + 2];
+        const no = t * 9;
+        normDst[no] = nx; normDst[no + 1] = ny; normDst[no + 2] = nz;
+        normDst[no + 3] = nx; normDst[no + 4] = ny; normDst[no + 5] = nz;
+        normDst[no + 6] = nx; normDst[no + 7] = ny; normDst[no + 8] = nz;
+        if (ohDst) {
+          const avgZ = (meshData.positions[no + 2] + meshData.positions[no + 5] + meshData.positions[no + 8]) / 3;
+          const onPlate = avgZ <= minZ + 0.08 && nz < -0.95;
+          let overhangStrength = 0;
+          if (!onPlate && nz < -sinThreshold) {
+            overhangStrength = Math.min(1, (-nz - sinThreshold) / Math.max(0.05, 1 - sinThreshold));
+          }
+          ohDst[t * 3] = overhangStrength;
+          ohDst[t * 3 + 1] = overhangStrength;
+          ohDst[t * 3 + 2] = overhangStrength;
+        }
+      }
+      existingNormAttr.needsUpdate = true;
+      if (existingOverhangAttr && ohDst) {
+        existingOverhangAttr.needsUpdate = true;
+      }
+      if (!existingGeo.getAttribute('color')) {
+        existingGeo.setAttribute('color', existingColorAttr);
+      }
+      customColorAttrRef.current = existingColorAttr;
+      existingGeo.computeBoundingBox();
+      existingGeo.computeBoundingSphere();
+      if (existingGeo.boundingBox) {
+        existingGeo.boundingBox.getCenter(modelCenterRef.current);
+      }
+      if (mainMesh.parent !== sceneRef.current && sceneRef.current) {
+        sceneRef.current.add(mainMesh);
+      }
+      mainMesh.visible = true;
+      fullUploadNeededRef.current = true;
+      localPushColoursRef.current(null);
+
+      bvhRef.current = new MeshBVH(
+        existingGeo,
+        { maxLeafTris: triCount > 250_000 ? 16 : 8, indirect: true } as any
+      );
+      faceNormalsRef.current = faceNormals;
+
+      if (propsRef.current.showWireframe) {
+        const wireGeo = new THREE.WireframeGeometry(existingGeo);
+        const oldWire = wireMesh.geometry;
+        wireMesh.geometry = wireGeo;
+        oldWire?.dispose();
+      } else {
+        const oldWire = wireMesh.geometry;
+        wireMesh.geometry = new THREE.BufferGeometry();
+        oldWire?.dispose();
+      }
+      return;
+    }
+
     const geo = buildViewportGeometry(meshData, SNAPMAKER_U1.overhangThresholdDeg);
+    if (
+      customColorAttrRef.current &&
+      customColorAttrRef.current.count === triCount * 3 &&
+      customColorAttrRef.current.itemSize === 3 &&
+      customColorAttrRef.current.array instanceof Float32Array
+    ) {
+      geo.setAttribute('aCustomTriColor', customColorAttrRef.current);
+      geo.setAttribute('color', customColorAttrRef.current);
+    } else {
+      const builtCustom = geo.getAttribute('aCustomTriColor') as THREE.BufferAttribute | undefined;
+      customColorAttrRef.current = builtCustom ?? null;
+      if (builtCustom && !geo.getAttribute('color')) {
+        geo.setAttribute('color', builtCustom);
+      }
+    }
+    if (hlAttrRef.current && hlAttrRef.current.count === triCount * 3) {
+      geo.setAttribute('aClusterHighlight', hlAttrRef.current);
+    } else {
+      const builtHl = geo.getAttribute('aClusterHighlight') as THREE.BufferAttribute | undefined;
+      hlAttrRef.current = builtHl ?? null;
+    }
+
     geo.computeBoundingBox();
+    geo.computeBoundingSphere();
     if (geo.boundingBox) {
       geo.boundingBox.getCenter(modelCenterRef.current);
     }
     const oldGeo = mainMesh.geometry;
     mainMesh.geometry = geo;
-    oldGeo.dispose();
+    if (mainMesh.parent !== sceneRef.current && sceneRef.current) {
+      sceneRef.current.add(mainMesh);
+    }
+    mainMesh.visible = true;
+    fullUploadNeededRef.current = true;
+    localPushColoursRef.current(null);
+    if (oldGeo && oldGeo !== geo) {
+      oldGeo.dispose();
+    }
 
-    // Build BVH with indirect:true so triangle indices match original meshData.faceToolheads 1:1
-    const triCount = Math.floor(meshData.positions.length / 9);
+    // Build BVH with indirect:true so triangle indices match triangleSlot 1:1
     if (triCount > 0) {
       bvhRef.current = new MeshBVH(
         geo,
@@ -1492,11 +2427,11 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
       const wireGeo = new THREE.WireframeGeometry(geo);
       const oldWire = wireMesh.geometry;
       wireMesh.geometry = wireGeo;
-      oldWire.dispose();
+      oldWire?.dispose();
     } else {
       const oldWire = wireMesh.geometry;
       wireMesh.geometry = new THREE.BufferGeometry();
-      oldWire.dispose();
+      oldWire?.dispose();
     }
   }, [meshData]);
 
@@ -1506,15 +2441,12 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
     lastPreviewCountRef.current = 0;
     rangeHoverPointRef.current = null;
     moveDragRef.current = null;
-    anglePressRef.current = null;
-    areaDragPtsRef.current = [];
-    areaVisBufRef.current = null;
-    setAreaDragPts([]);
     syncRangeDimsRef.current();
+    if (!mainMeshRef || !mainMeshRef.current) return;
     const mainMesh = mainMeshRef.current;
-    if (!mainMesh) return;
+    if (!mainMesh.geometry || !mainMesh.geometry.attributes) return;
     const attr = mainMesh.geometry.getAttribute('aPreview') as THREE.BufferAttribute | undefined;
-    if (attr) {
+    if (attr && attr.array) {
       (attr.array as Float32Array).fill(0);
       attr.needsUpdate = true;
     }
@@ -1528,10 +2460,11 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
   // Sync active model isolation mask & hidden model visibility into GPU `aModelDim`
   // (2 = hidden/discard, 1 = dimmed/non-selected, 0 = active)
   useEffect(() => {
+    if (!mainMeshRef || !mainMeshRef.current) return;
     const mainMesh = mainMeshRef.current;
-    if (!mainMesh) return;
+    if (!mainMesh.geometry || !mainMesh.geometry.attributes) return;
     const attr = mainMesh.geometry.getAttribute('aModelDim') as THREE.BufferAttribute | undefined;
-    if (!attr) return;
+    if (!attr || !attr.array) return;
     const arr = attr.array as Float32Array;
     const triCount = Math.floor(arr.length / 3);
     const hasSel = Boolean(selectedModelMask && selectedModelMask.length === triCount);
@@ -1550,6 +2483,55 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
     }
     attr.needsUpdate = true;
   }, [selectedModelMask, hiddenModelMask, meshData]);
+
+  // Push triangle colours & schedule a redraw whenever palette, mode, slots, or freeze state changes
+  useEffect(() => {
+    const snap = lastSyncedDepsSnapshotRef.current;
+    if (
+      lastSyncedToolheadsRef.current === toolheads &&
+      snap &&
+      snap.activeTool === activeTool &&
+      snap.aiViewportColorOverride === aiViewportColorOverride &&
+      snap.meshData === meshData &&
+      snap.forceRawFallback === forceRawFallback &&
+      snap.projectionFrozen === projectionFrozen &&
+      snap.frozenColorRevision === frozenColorRevision
+    ) {
+      lastSyncedToolheadsRef.current = null;
+      lastSyncedDepsSnapshotRef.current = null;
+      return;
+    }
+    lastSyncedToolheadsRef.current = null;
+    lastSyncedDepsSnapshotRef.current = null;
+    fullUploadNeededRef.current = true;
+    localPushColoursRef.current(null);
+  }, [activeTool, aiViewportColorOverride, toolheads, meshData, forceRawFallback, projectionFrozen, frozenColorRevision]);
+
+  useEffect(() => {
+    if (!enqueueDirtyTrisRef) return;
+    enqueueDirtyTrisRef.current = (tris?: Uint32Array | number[] | null) => {
+      if (tris && tris.length > 0 && !fullUploadNeededRef.current) {
+        for (let i = 0; i < tris.length; i++) {
+          dirtyTrisRef.current.push(tris[i]);
+        }
+        uploadDirtyRef.current = true;
+        invalidateRef.current();
+      } else {
+        fullUploadNeededRef.current = true;
+        uploadDirtyRef.current = true;
+        invalidateRef.current();
+      }
+    };
+    return () => {
+      enqueueDirtyTrisRef.current = null;
+    };
+  }, [enqueueDirtyTrisRef]);
+
+  useEffect(() => {
+    if (slotRevision !== undefined && (dirtyTrisRef.current.length > 0 || fullUploadNeededRef.current)) {
+      localPushColoursRef.current();
+    }
+  }, [slotRevision]);
 
   // Auto-frame camera when importing or switching models
   useEffect(() => {
@@ -1604,9 +2586,9 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
   useEffect(() => {
     if (buildPlateGroupRef.current) buildPlateGroupRef.current.visible = showBuildPlate;
     if (volumeCageRef.current) volumeCageRef.current.visible = showBuildVolume;
-    const wireMesh = wireframeRef.current;
-    const mainMesh = mainMeshRef.current;
-    if (wireMesh && mainMesh) {
+    const wireMesh = wireframeRef?.current;
+    const mainMesh = mainMeshRef?.current;
+    if (wireMesh && wireMesh.geometry && mainMesh && mainMesh.geometry && mainMesh.geometry.attributes) {
       wireMesh.visible = showWireframe;
       if (showWireframe && wireMesh.geometry.attributes.position === undefined && mainMesh.geometry.attributes.position) {
         const wireGeo = new THREE.WireframeGeometry(mainMesh.geometry);
@@ -1616,6 +2598,135 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
       }
     }
   }, [showBuildPlate, showBuildVolume, showWireframe]);
+
+  useEffect(() => {
+    if (!props.resetViewportResourcesRef) return;
+    props.resetViewportResourcesRef.current = {
+      disposeGeometryAndMaterials: () => {
+        const mainMesh = mainMeshRef.current;
+        if (mainMesh) {
+          const oldGeo = mainMesh.geometry;
+          mainMesh.geometry = new THREE.BufferGeometry();
+          oldGeo.dispose();
+        }
+        const wireMesh = wireframeRef.current;
+        if (wireMesh) {
+          const oldWire = wireMesh.geometry;
+          wireMesh.geometry = new THREE.BufferGeometry();
+          oldWire.dispose();
+        }
+        const secMesh = secondaryMeshRef.current;
+        if (secMesh) {
+          const oldSec = secMesh.geometry;
+          secMesh.geometry = new THREE.BufferGeometry();
+          oldSec.dispose();
+        }
+        if (shaderMatRef.current) {
+          const freshMat = createMultiMaterialShader(propsRef.current.toolheads);
+          const oldMat = shaderMatRef.current;
+          shaderMatRef.current = freshMat;
+          if (mainMesh) mainMesh.material = freshMat;
+          oldMat.dispose();
+        }
+        customColorAttrRef.current = null;
+        hlAttrRef.current = null;
+        prevPositionsRef.current = null;
+        bvhRef.current = null;
+        topologyRef.current = null;
+        faceNormalsRef.current = new Float32Array(0);
+        activeStrokeRef.current = null;
+        dirtyTrisRef.current.length = 0;
+        uploadDirtyRef.current = false;
+        fullUploadNeededRef.current = true;
+      },
+      recreateAndClearIdTarget: () => {
+        if (idRenderTargetRef.current) {
+          idRenderTargetRef.current.dispose();
+          idRenderTargetRef.current = null;
+        }
+        const nextRt = createAiAssistIdRenderTarget();
+        idRenderTargetRef.current = nextRt;
+        if (rendererRef.current) {
+          clearAiAssistIdRenderTarget(rendererRef.current, nextRt);
+        }
+      },
+    };
+    return () => {
+      if (props.resetViewportResourcesRef) {
+        props.resetViewportResourcesRef.current = null;
+      }
+    };
+  }, [props.resetViewportResourcesRef]);
+
+  useEffect(() => {
+    if (!aiAssistCaptureRef) return;
+    aiAssistCaptureRef.current = async (views, modelName) => {
+      const renderer = rendererRef.current;
+      if (!renderer) {
+        throw new Error('3D WebGL renderer is not initialized.');
+      }
+      const p = propsRef.current;
+      const meshView: EditableMeshData = {
+        ...p.meshData,
+        triangleSlot: p.triangleSlotRef?.current ?? defaultTriangleSlotRef.current,
+        triangleManual: p.triangleManualRef?.current ?? defaultTriangleManualRef.current,
+      };
+      return captureAiAssistViewsOffscreen(
+        renderer,
+        meshView,
+        p.toolheads,
+        views,
+        modelName,
+        p.hiddenModelMask,
+        idRenderTargetRef.current
+      );
+    };
+    return () => {
+      aiAssistCaptureRef.current = null;
+    };
+  }, [aiAssistCaptureRef]);
+
+  useEffect(() => {
+    if (!aiAssistPreviewRef) return;
+    aiAssistPreviewRef.current = async (
+      projectionData,
+      mode,
+      showUnassigned,
+      triToolheads,
+      toolheadColors,
+      frozenColors,
+      frozenHasColor
+    ) => {
+      const renderer = rendererRef.current;
+      if (!renderer) {
+        throw new Error('3D WebGL renderer is not initialized.');
+      }
+      const p = propsRef.current;
+      const meshView: EditableMeshData = {
+        ...p.meshData,
+        triangleSlot: p.triangleSlotRef?.current ?? defaultTriangleSlotRef.current,
+        triangleManual: p.triangleManualRef?.current ?? defaultTriangleManualRef.current,
+      };
+      return renderPerTrianglePreviewViews(
+        renderer,
+        meshView,
+        projectionData,
+        mode,
+        showUnassigned,
+        p.hiddenModelMask,
+        undefined,
+        triToolheads,
+        toolheadColors,
+        p.manualMarksRef?.current ?? defaultManualMarksRef.current,
+        frozenColors,
+        frozenHasColor,
+        faceNormalsRef.current
+      );
+    };
+    return () => {
+      aiAssistPreviewRef.current = null;
+    };
+  }, [aiAssistPreviewRef]);
 
   const handleCameraPreset = (preset: CameraPreset) => {
     const cam = cameraRef.current;
@@ -1668,22 +2779,6 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
               : ''
         }`}
       />
-      {activeTool === 'fill' &&
-        fillMode === 'angle' &&
-        areaDragPts.length >= 2 && (
-          <svg className="cursor-area-overlay" aria-hidden="true">
-            <rect
-              x={Math.min(areaDragPts[0].x, areaDragPts[areaDragPts.length - 1].x)}
-              y={Math.min(areaDragPts[0].y, areaDragPts[areaDragPts.length - 1].y)}
-              width={Math.abs(areaDragPts[areaDragPts.length - 1].x - areaDragPts[0].x)}
-              height={Math.abs(areaDragPts[areaDragPts.length - 1].y - areaDragPts[0].y)}
-              fill="rgba(34, 211, 238, 0.14)"
-              stroke="#22d3ee"
-              strokeWidth={2}
-              strokeDasharray="6 4"
-            />
-          </svg>
-        )}
       <ViewCube cameraQuaternion={camQuat} onSelectPreset={handleCameraPreset} />
 
       <div className="viewport-hud-bottom">

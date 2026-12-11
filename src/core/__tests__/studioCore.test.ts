@@ -7,7 +7,10 @@ import {
   analyzeTopology,
   buildModelSelectionMask,
   buildViewportGeometry,
+  checkTriangleSlotLength,
+  cloneMeshData,
   computeMeshStats,
+  validateTriangleSlotLength,
   computePerTriangleNormals,
   extractPlateModels,
   layFaceFlatOnPlate,
@@ -68,6 +71,52 @@ import {
   subdivideMeshMidpoint,
   TEXTURE_LIBRARY,
 } from '../texturePaintEngine';
+import {
+  AI_ASSIST_DEFAULT_PALETTE,
+  AI_ASSIST_DEFAULT_VIEWS,
+  AI_ASSIST_STYLE_INSTRUCTIONS,
+  buildAiAssistPrompt,
+  computeAiAssistCoverage,
+  computeAiAssistViewCamera,
+  getAiAssistFileName,
+  getAiAssistPreviewFileName,
+} from '../aiAssistEngine';
+import {
+  alignImportedImageToSilhouette,
+  assertSlotsInPalette,
+  backProjectAndFillMeshColors,
+  buildSnappedPalette,
+  computeCaptureShadingRgb,
+  computeDerivedSnapRadius,
+  computePaletteMinDist,
+  computeRegistrationIoU,
+  detectBackgroundRgb,
+  fillSlotsMultiSourceBFS,
+  freezeProjectionTriangleColors,
+  isBackgroundRgb,
+  logViewSlotSamples,
+  matchViewFromFilename,
+  meshPositionsMatch,
+  snapToPalette,
+  validateAndResampleImage,
+} from '../aiAssistImportEngine';
+import {
+  assignClustersToToolheads,
+  assignClusterToToolheadSlot,
+  buildAssignmentResultFromMapping,
+  carryPinsAcrossRecluster,
+  DEFAULT_CLUSTER_THRESHOLD,
+  deltaE76,
+  reconcileToolheadsWithReduction,
+  reduceMeshAlbedoColors,
+  reduceMeshAlbedoColorsFromBuffers,
+  seedToolheadHexesFromClusters,
+} from '../aiAssistColorReduce';
+import {
+  compressIdBufferRle,
+  computeMeshFileHash,
+  decompressIdBufferRle,
+} from '../aiAssistSessionDb';
 import { ToolheadId } from '../../types/studio';
 
 describe('Voxel Greedy Meshing', () => {
@@ -3031,5 +3080,1396 @@ describe('Smart Fill By Angle Cursor Area Selection', () => {
     expect(present.has(3)).toBe(false);
     expect(present.has(1)).toBe(true);
     expect(present.has(2)).toBe(true);
+  });
+
+  it('AI Assist Paint builds prompt from template with Style or Add Colour hexes (max 4), defaults to all 5 views, frames views, names files, and computes coverage', () => {
+    expect(AI_ASSIST_DEFAULT_PALETTE).toHaveLength(0);
+    expect(AI_ASSIST_DEFAULT_VIEWS).toEqual(['Left', 'Right', 'Front', 'Back', 'Top']);
+
+    const realisticPrompt = buildAiAssistPrompt(AI_ASSIST_DEFAULT_VIEWS, [], 'Realistic');
+    expect(realisticPrompt).toContain(
+      'I am uploading 5 images: Left, Right, Front, Back, Top.'
+    );
+    expect(realisticPrompt).toContain(
+      `Return 5 separate images, in the same order as the inputs, each square, at least 1024x1024, at the highest resolution you can produce.\n\n${AI_ASSIST_STYLE_INSTRUCTIONS.Realistic}\nUse at most four colours in total, and use the exact same colour values in all five images.`
+    );
+    expect(realisticPrompt).toContain(
+      '4. The background must be a flat mid-grey, exactly RGB 128 128 128, uniform across the whole frame, with no gradient, no vignette, no shadow and no texture. Keep the silhouette pixel-identical to the input image.'
+    );
+    expect(realisticPrompt).toContain(
+      'After the images, write a short table: part name and the final colour you used, one row per colour.'
+    );
+    expect(realisticPrompt).not.toContain('{{COLOUR_LINE}}');
+
+    const pastelPrompt = buildAiAssistPrompt(AI_ASSIST_DEFAULT_VIEWS, [], 'Pastel');
+    expect(pastelPrompt).toContain(AI_ASSIST_STYLE_INSTRUCTIONS.Pastel);
+    expect(pastelPrompt).not.toBe(realisticPrompt);
+
+    const addedColourPrompt = buildAiAssistPrompt(
+      AI_ASSIST_DEFAULT_VIEWS,
+      [
+        { id: '1', partName: 'Body', hex: 'f59f4b' },
+        { id: '2', partName: 'Belly', hex: '#fffaf5' },
+        { id: '3', partName: 'Ears', hex: '9a5e36' },
+        { id: '4', partName: 'Eyes', hex: '3d3228' },
+        { id: '5', partName: 'ExtraIgnored', hex: '112233' },
+      ],
+      'Cartoon'
+    );
+    expect(addedColourPrompt).toContain(
+      'Use only these colours: #F59F4B, #FFFAF5, #9A5E36, #3D3228. Assign each part of the subject to the colour that fits it best. Do not use any other colour and do not blend between them.'
+    );
+    expect(addedColourPrompt).not.toContain('#112233');
+    expect(addedColourPrompt).not.toContain(AI_ASSIST_STYLE_INSTRUCTIONS.Cartoon);
+
+    expect(getAiAssistFileName('My Horse v2.3mf', 'Front')).toBe('my_horse_v2_front_1024.png');
+    expect(getAiAssistPreviewFileName('My Horse v2.3mf', 'Front')).toBe('my_horse_v2_front_preview.png');
+
+    // Framing consistency across Left, Right, Front, Back, Top
+    const box = createPrimitiveMeshData('cube', 20, 0);
+    // Stretch along X by 2x (40 x 20 x 20)
+    for (let i = 0; i < box.positions.length; i += 3) {
+      box.positions[i] *= 2;
+    }
+    const cams = (['Left', 'Right', 'Front', 'Back', 'Top'] as const).map((v) =>
+      computeAiAssistViewCamera(box, v)
+    );
+    for (const c of cams) {
+      expect(c).toBeInstanceOf(THREE.OrthographicCamera);
+      // maxSpan = 40 -> halfExtent = 40 * 0.5 * 1.08 = 21.6
+      expect(c.right).toBeCloseTo(21.6, 4);
+      expect(c.top).toBeCloseTo(21.6, 4);
+      expect(c.left).toBeCloseTo(-21.6, 4);
+      expect(c.bottom).toBeCloseTo(-21.6, 4);
+    }
+
+    // Coverage threshold: >= 1 visible pixel per triangle across union of ID buffers + silhouette pixel ratio
+    const bufA = new Uint32Array(100);
+    const bufB = new Uint32Array(100);
+    bufA[0] = 1; // tri 1 has 1 pixel -> covered
+    bufA[1] = 2; // tri 2 has 1 pixel in A + 2 in B -> covered
+    bufB[0] = 2;
+    bufB[1] = 2;
+    bufB[2] = 3; // tri 3 has 1 pixel -> covered
+    // tri 4 has 0 pixels -> NOT covered
+    const cov = computeAiAssistCoverage([{ idBuffer: bufA }, { idBuffer: bufB }], 4);
+    expect(cov.visibleTriangles).toBe(3);
+    expect(cov.totalTriangles).toBe(4);
+    expect(cov.percent).toBeCloseTo(75, 3);
+    expect(cov.coveredSilhouettePixels).toBe(5);
+    expect(cov.totalSilhouettePixels).toBe(5);
+    expect(cov.silhouettePercent).toBeCloseTo(100, 3);
+    expect(cov.isLowCoverage).toBe(true);
+
+    // Simulate dense 300k-triangle mesh where each visible triangle has only 1-2 pixels across 5 views
+    const denseTotal = 300_000;
+    const denseBuf = new Uint32Array(270_000);
+    for (let i = 0; i < 270_000; i++) {
+      denseBuf[i] = i + 1;
+    }
+    const covDense = computeAiAssistCoverage([{ idBuffer: denseBuf }], denseTotal);
+    expect(covDense.visibleTriangles).toBe(270_000);
+    expect(covDense.percent).toBeCloseTo(90, 3);
+    expect(covDense.silhouettePercent).toBeCloseTo(100, 3);
+    expect(covDense.isLowCoverage).toBe(false);
+  });
+
+  it('AI Assist Import handles filename matching, aspect/resampling, IoU, back-projection with 2px AA guard, BFS fill, and RLE ID compression', () => {
+    // 1. Filename matching
+    expect(matchViewFromFilename('horse_left_1024.png')).toBe('Left');
+    expect(matchViewFromFilename('model_RIGHT.PNG')).toBe('Right');
+    expect(matchViewFromFilename('badge_front.webp')).toBe('Front');
+    expect(matchViewFromFilename('v1_back_2048.png')).toBe('Back');
+    expect(matchViewFromFilename('part_top.jpg')).toBe('Top');
+    expect(matchViewFromFilename('gemini_output_01.png')).toBeNull();
+
+    // 2. Aspect ratio validation & resampling
+    const rectSrc = new Uint8ClampedArray(120 * 100 * 4).fill(180);
+    const badAspect = validateAndResampleImage(rectSrc, 120, 100, 1024, 1024);
+    expect(badAspect.ok).toBe(false);
+    if (!badAspect.ok) {
+      expect(badAspect.error).toBe('aspect ratio changed, the image was cropped or letterboxed');
+    }
+
+    // Area-average downscale 16x16 -> 8x8 preserves solid color & reports 0.5x scaleFactor
+    const src16 = new Uint8ClampedArray(16 * 16 * 4);
+    for (let i = 0; i < 16 * 16; i++) {
+      src16[i * 4] = 139;
+      src16[i * 4 + 1] = 74;
+      src16[i * 4 + 2] = 43;
+      src16[i * 4 + 3] = 255;
+    }
+    const down = validateAndResampleImage(src16, 16, 16, 8, 8);
+    expect(down.ok).toBe(true);
+    if (down.ok) {
+      expect(down.result.scaleFactor).toBeCloseTo(0.5, 4);
+      expect(down.result.method).toBe('area-average');
+      expect(down.result.rgba[0]).toBe(139);
+      expect(down.result.rgba[1]).toBe(74);
+      expect(down.result.rgba[2]).toBe(43);
+    }
+
+    // Bicubic upscale 8x8 -> 16x16 reports 2.0x scaleFactor
+    const src8 = new Uint8ClampedArray(8 * 8 * 4);
+    for (let i = 0; i < 8 * 8; i++) {
+      src8[i * 4] = 30;
+      src8[i * 4 + 1] = 144;
+      src8[i * 4 + 2] = 255;
+      src8[i * 4 + 3] = 255;
+    }
+    const up = validateAndResampleImage(src8, 8, 8, 16, 16);
+    expect(up.ok).toBe(true);
+    if (up.ok) {
+      expect(up.result.scaleFactor).toBeCloseTo(2.0, 4);
+      expect(up.result.method).toBe('bicubic');
+      expect(up.result.rgba[0]).toBe(30);
+    }
+
+    // 3. Registration IoU check
+    const idBuf = new Uint32Array(100);
+    const impOk = new Uint8ClampedArray(100 * 4);
+    const impShift = new Uint8ClampedArray(100 * 4);
+    for (let i = 0; i < 100; i++) {
+      const o = i * 4;
+      // Flat #F0F0F0 bg everywhere initially
+      impOk[o] = 240; impOk[o + 1] = 240; impOk[o + 2] = 240; impOk[o + 3] = 255;
+      impShift[o] = 240; impShift[o + 1] = 240; impShift[o + 2] = 240; impShift[o + 3] = 255;
+      if (i >= 20 && i < 70) {
+        idBuf[i] = 1;
+        impOk[o] = 139; impOk[o + 1] = 74; impOk[o + 2] = 43;
+      }
+      if (i >= 40 && i < 90) {
+        impShift[o] = 139; impShift[o + 1] = 74; impShift[o + 2] = 43;
+      }
+    }
+    const regOk = computeRegistrationIoU(impOk, idBuf);
+    expect(regOk.iou).toBeCloseTo(1.0, 4);
+    expect(regOk.flagged).toBe(false);
+
+    const regBad = computeRegistrationIoU(impShift, idBuf);
+    expect(regBad.iou).toBeLessThan(0.95);
+    expect(regBad.flagged).toBe(true);
+
+    // 4. Single-view winner back-projection:
+    // dot(n, v) sorting + d <= 0.2 skip, capture matrix projection, 2px eroded mask,
+    // depth occlusion test, 3x3 OKLab median, no neighbor copy, per-view & unassigned area stats.
+    const cube = createPrimitiveMeshData('cube', 20, 0); // 12 equal-area triangles
+    const renderSyntheticOrthoView = (
+      meshObj: typeof cube,
+      viewName: 'Left' | 'Right' | 'Front' | 'Back' | 'Top',
+      colorForTri: (t: number) => [number, number, number],
+      size = 64
+    ) => {
+      const cam = computeAiAssistViewCamera(meshObj, viewName);
+      const vp = new THREE.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+      const cameraMatrix = new Float32Array(vp.elements);
+      const cameraWorldMatrix = new Float32Array(cam.matrixWorld.elements);
+      const projectionMatrix = new Float32Array(cam.projectionMatrix.elements);
+      const idBuffer = new Uint32Array(size * size);
+      const depthBuffer = new Float32Array(size * size).fill(1.0);
+      const rgba = new Uint8ClampedArray(size * size * 4);
+      for (let i = 0; i < size * size; i++) {
+        rgba[i * 4] = 240;
+        rgba[i * 4 + 1] = 240;
+        rgba[i * 4 + 2] = 240;
+        rgba[i * 4 + 3] = 255;
+      }
+
+      const triCnt = Math.floor(meshObj.positions.length / 9);
+      const norms = computePerTriangleNormals(meshObj.positions);
+      const projVert = (x: number, y: number, z: number) => {
+        const m = cameraMatrix;
+        const cx = m[0] * x + m[4] * y + m[8] * z + m[12];
+        const cy = m[1] * x + m[5] * y + m[9] * z + m[13];
+        const cz = m[2] * x + m[6] * y + m[10] * z + m[14];
+        const cw = m[3] * x + m[7] * y + m[11] * z + m[15];
+        const nx = cx / cw;
+        const ny = cy / cw;
+        const nz = cz / cw;
+        return {
+          sx: (nx * 0.5 + 0.5) * size,
+          sy: (0.5 - 0.5 * ny) * size,
+          depth: nz * 0.5 + 0.5,
+        };
+      };
+
+      const negFwd = [cameraWorldMatrix[8], cameraWorldMatrix[9], cameraWorldMatrix[10]];
+      for (let t = 0; t < triCnt; t++) {
+        const dot = norms[t * 3] * negFwd[0] + norms[t * 3 + 1] * negFwd[1] + norms[t * 3 + 2] * negFwd[2];
+        if (dot <= 0) continue;
+        const o = t * 9;
+        const p0 = projVert(meshObj.positions[o], meshObj.positions[o + 1], meshObj.positions[o + 2]);
+        const p1 = projVert(meshObj.positions[o + 3], meshObj.positions[o + 4], meshObj.positions[o + 5]);
+        const p2 = projVert(meshObj.positions[o + 6], meshObj.positions[o + 7], meshObj.positions[o + 8]);
+        const minX = Math.max(0, Math.floor(Math.min(p0.sx, p1.sx, p2.sx)));
+        const maxX = Math.min(size - 1, Math.ceil(Math.max(p0.sx, p1.sx, p2.sx)));
+        const minY = Math.max(0, Math.floor(Math.min(p0.sy, p1.sy, p2.sy)));
+        const maxY = Math.min(size - 1, Math.ceil(Math.max(p0.sy, p1.sy, p2.sy)));
+        const denom = (p1.sy - p2.sy) * (p0.sx - p2.sx) + (p2.sx - p1.sx) * (p0.sy - p2.sy);
+        if (Math.abs(denom) < 1e-8) continue;
+        const [cr, cg, cb] = colorForTri(t);
+        for (let py = minY; py <= maxY; py++) {
+          for (let px = minX; px <= maxX; px++) {
+            const x = px + 0.5;
+            const y = py + 0.5;
+            const w0 = ((p1.sy - p2.sy) * (x - p2.sx) + (p2.sx - p1.sx) * (y - p2.sy)) / denom;
+            const w1 = ((p2.sy - p0.sy) * (x - p2.sx) + (p0.sx - p2.sx) * (y - p2.sy)) / denom;
+            const w2 = 1 - w0 - w1;
+            if (w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4) continue;
+            const d = w0 * p0.depth + w1 * p1.depth + w2 * p2.depth;
+            const idx = py * size + px;
+            if (d < depthBuffer[idx]) {
+              depthBuffer[idx] = d;
+              idBuffer[idx] = t + 1;
+              rgba[idx * 4] = cr;
+              rgba[idx * 4 + 1] = cg;
+              rgba[idx * 4 + 2] = cb;
+            }
+          }
+        }
+      }
+
+      return {
+        rowId: `view-${viewName.toLowerCase()}`,
+        viewName,
+        idBuffer,
+        depthBuffer,
+        cameraMatrix,
+        cameraWorldMatrix,
+        projectionMatrix,
+        rgba,
+        width: size,
+        height: size,
+      };
+    };
+
+    const frontView = renderSyntheticOrthoView(cube, 'Front', () => [200, 40, 20]);
+    const backView = renderSyntheticOrthoView(cube, 'Back', () => [40, 120, 190]);
+    // Put a single-pixel green spike at the center of Front triangle centroid -> 3x3 OKLab median rejects it
+    const frontTriIdx = Array.from({ length: 12 }, (_, t) => t).find(
+      (t) => computePerTriangleNormals(cube.positions)[t * 3 + 1] < -0.9
+    )!;
+    {
+      const o = frontTriIdx * 9;
+      const cx = (cube.positions[o] + cube.positions[o + 3] + cube.positions[o + 6]) / 3;
+      const cy = (cube.positions[o + 1] + cube.positions[o + 4] + cube.positions[o + 7]) / 3;
+      const cz = (cube.positions[o + 2] + cube.positions[o + 5] + cube.positions[o + 8]) / 3;
+      const m = frontView.cameraMatrix!;
+      const cw = m[3] * cx + m[7] * cy + m[11] * cz + m[15];
+      const px = Math.floor(((m[0] * cx + m[4] * cy + m[8] * cz + m[12]) / cw * 0.5 + 0.5) * 64);
+      const py = Math.floor((0.5 - 0.5 * ((m[1] * cx + m[5] * cy + m[9] * cz + m[13]) / cw)) * 64);
+      const spikeIdx = py * 64 + px;
+      frontView.rgba[spikeIdx * 4] = 10;
+      frontView.rgba[spikeIdx * 4 + 1] = 250;
+      frontView.rgba[spikeIdx * 4 + 2] = 10;
+    }
+
+    const capturedLogs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => {
+      capturedLogs.push(args.map(String).join(' '));
+      origLog(...args);
+    };
+    let proj: ReturnType<typeof backProjectAndFillMeshColors>;
+    try {
+      proj = backProjectAndFillMeshColors(cube, [frontView, backView]);
+    } finally {
+      console.log = origLog;
+    }
+    const fillLog = capturedLogs.find((s) => s.startsWith('[fill]'));
+
+    // Cube has 2 Front tris + 2 Back tris directly assigned; 8 orthogonal side/top/bottom tris (dot=0 < 0.3) wait 2 blocked passes and fill on pass 3 via fallback
+    expect(proj.assignedCount).toBe(4);
+    expect(proj.filledCount).toBe(8);
+    expect(proj.stillUnassignedCount).toBe(0);
+    expect(proj.unassignedAreaPercent).toBe(0);
+    expect(proj.filledLowDotCount).toBe(8);
+    expect(proj.perPassFilledCounts).toEqual([0, 0, 8, 0]);
+    expect(proj.perViewAssignedCounts.map((v) => v.count)).toEqual([2, 2]);
+    expect(fillLog).toBeDefined();
+    expect(fillLog).toContain('passes=[p1=0 p2=0 p3=8 p4=0]');
+    expect(fillLog).toContain('totalFilled=8');
+    expect(fillLog).toContain('remainingUnassigned=0');
+    expect(fillLog).toContain('filledLowDot(<0.5)=8');
+    expect(fillLog).toContain('colors=[');
+
+    // Every filled triangle must take an existing sampled colour (never an invented/blended RGB)
+    for (let t = 0; t < proj.rawAssigned.length; t++) {
+      expect(proj.triStatus[t]).toBeGreaterThan(0);
+      const r = proj.filledColors[t * 3];
+      const g = proj.filledColors[t * 3 + 1];
+      const b = proj.filledColors[t * 3 + 2];
+      const isFront = r === 200 && g === 40 && b === 20;
+      const isBack = r === 40 && g === 120 && b === 190;
+      expect(isFront || isBack).toBe(true);
+    }
+
+    // Front tri received OKLab 3x3 median [200, 40, 20] despite center spike
+    expect(proj.rawAssigned[frontTriIdx]).toBe(1);
+    expect(proj.rawColors[frontTriIdx * 3]).toBe(200);
+    expect(proj.rawColors[frontTriIdx * 3 + 1]).toBe(40);
+    expect(proj.rawColors[frontTriIdx * 3 + 2]).toBe(20);
+    const diagA = proj.viewDiagnosticsByRowId['view-front'];
+    expect(diagA.readPixels).toBe(64 * 64);
+    expect(diagA.acceptedPixels).toBe(18); // 2 winning tris * 9 px in 3x3
+
+    // Disconnected 2nd cube component remains completely unassigned and stops cleanly
+    const twoPositions = new Float32Array(cube.positions.length * 2);
+    twoPositions.set(cube.positions, 0);
+    for (let i = 0; i < cube.positions.length; i += 3) {
+      twoPositions[cube.positions.length + i] = cube.positions[i] + 100;
+      twoPositions[cube.positions.length + i + 1] = cube.positions[i + 1];
+      twoPositions[cube.positions.length + i + 2] = cube.positions[i + 2];
+    }
+    const twoCubes: typeof cube = {
+      name: 'two-cubes',
+      positions: twoPositions,
+      faceToolheads: new Uint8Array(cube.faceToolheads.length * 2),
+    };
+    const projTwo = backProjectAndFillMeshColors(twoCubes, [frontView, backView]);
+    expect(projTwo.assignedCount).toBe(4);
+    expect(projTwo.filledCount).toBe(8);
+    expect(projTwo.stillUnassignedCount).toBe(12);
+    expect(projTwo.unassignedAreaPercent).toBeCloseTo(50, 1);
+
+    // Smooth dot >= 0.3 edge propagation takes precedence over < 0.3 fallback across passes
+    let backTriIdx = -1;
+    for (let t = 0; t < proj.rawAssigned.length; t++) {
+      if (proj.rawAssigned[t] === 1 && t !== frontTriIdx && proj.rawColors[t * 3] === 40) {
+        backTriIdx = t;
+        break;
+      }
+    }
+    expect(backTriIdx).toBeGreaterThanOrEqual(0);
+    const getTriVerts = (t: number): [number, number, number][] => {
+      const o = t * 9;
+      return [
+        [cube.positions[o], cube.positions[o + 1], cube.positions[o + 2]],
+        [cube.positions[o + 3], cube.positions[o + 4], cube.positions[o + 5]],
+        [cube.positions[o + 6], cube.positions[o + 7], cube.positions[o + 8]],
+      ];
+    };
+    const triNorm = (v: [number, number, number][]): [number, number, number] => {
+      const ux = v[1][0] - v[0][0], uy = v[1][1] - v[0][1], uz = v[1][2] - v[0][2];
+      const vx = v[2][0] - v[0][0], vy = v[2][1] - v[0][1], vz = v[2][2] - v[0][2];
+      const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+      const l = Math.hypot(nx, ny, nz) || 1;
+      return [nx / l, ny / l, nz / l];
+    };
+    const dot3 = (a: [number, number, number], b: [number, number, number]) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const fVerts = getTriVerts(frontTriIdx);
+    const bVerts = getTriVerts(backTriIdx);
+    // Find an outer axis-aligned edge (F0, F1) of frontTriIdx (same x or same y)
+    const fEdges: [[number, number, number], [number, number, number]][] = [
+      [fVerts[0], fVerts[1]],
+      [fVerts[1], fVerts[2]],
+      [fVerts[2], fVerts[0]],
+    ];
+    const [F0, F1] = fEdges.find(([a, b]) => Math.abs(a[0] - b[0]) < 1e-4 || Math.abs(a[1] - b[1]) < 1e-4)!;
+    const nFront = triNorm(fVerts);
+    const nBack = triNorm(bVerts);
+    // Pick P on Back furthest from the (F0, F1) line in nFront's plane so tri13 has |dot(n13, nFront)| >= 0.5,
+    // and Q sharing an axis-aligned outer edge of Back with P so tri12 lies on the same slanted quad as tri13.
+    let P = bVerts[0];
+    let bestTilt = -1;
+    for (const candP of bVerts) {
+      const tilt = Math.abs(dot3(triNorm([F0, F1, candP]), nFront));
+      if (tilt > bestTilt) {
+        bestTilt = tilt;
+        P = candP;
+      }
+    }
+    const Q =
+      bVerts.find(
+        (v) =>
+          v !== P &&
+          ((Math.abs(v[0] - P[0]) < 1e-4 && Math.abs(v[1] - P[1]) > 1e-4) ||
+            (Math.abs(v[1] - P[1]) < 1e-4 && Math.abs(v[0] - P[0]) > 1e-4)) &&
+          Math.abs((v[0] - P[0]) * (F1[0] - F0[0]) + (v[1] - P[1]) * (F1[1] - F0[1])) > 1e-4
+      ) ?? bVerts.find((v) => v !== P)!;
+    // Collapse the 8 unassigned side tris so Front & Back outer edges are pure 2-manifold boundary edges, then bridge via tri 12 & tri 13
+    const smoothPositions = new Float32Array(cube.positions.length + 18);
+    smoothPositions.set(cube.positions, 0);
+    for (let t = 0; t < proj.rawAssigned.length; t++) {
+      if (proj.rawAssigned[t] === 0) {
+        const o = t * 9;
+        for (let k = 0; k < 9; k++) smoothPositions[o + k] = 9999 + t;
+      }
+    }
+    const cand13A: [number, number, number][] = [F0, F1, P];
+    const cand13B: [number, number, number][] = [F1, F0, P];
+    const tri13Verts = dot3(triNorm(cand13A), nFront) >= 0 ? cand13A : cand13B;
+    const n13 = triNorm(tri13Verts);
+    const sharedF = Math.hypot(F1[0] - P[0], F1[1] - P[1], F1[2] - P[2]) >= Math.hypot(F0[0] - P[0], F0[1] - P[1], F0[2] - P[2]) ? F1 : F0;
+    const cand12A: [number, number, number][] = [P, Q, sharedF];
+    const cand12B: [number, number, number][] = [Q, P, sharedF];
+    const tri12Fixed = dot3(triNorm(cand12A), n13) >= 0 ? cand12A : cand12B;
+    const n12 = triNorm(tri12Fixed);
+    expect(dot3(n13, nFront)).toBeGreaterThanOrEqual(0.3);
+    expect(dot3(n12, n13)).toBeGreaterThanOrEqual(0.3);
+    expect(dot3(n12, nBack)).toBeLessThan(0.3);
+
+    let wp = cube.positions.length;
+    for (const v of tri12Fixed) {
+      smoothPositions[wp++] = v[0];
+      smoothPositions[wp++] = v[1];
+      smoothPositions[wp++] = v[2];
+    }
+    for (const v of tri13Verts) {
+      smoothPositions[wp++] = v[0];
+      smoothPositions[wp++] = v[1];
+      smoothPositions[wp++] = v[2];
+    }
+    const smoothMesh: typeof cube = {
+      name: 'cube-with-smooth-bridge',
+      positions: smoothPositions,
+      faceToolheads: new Uint8Array(cube.faceToolheads.length + 2),
+    };
+    const projSmooth = backProjectAndFillMeshColors(smoothMesh, [frontView, backView]);
+    // Pass 1 fills tri 13 from frontTri (dot >= 0.3) -> [200, 40, 20], while tri 12 waits (blocked against backTri dot < 0.3).
+    // Pass 2 fills tri 12 from tri 13 (dot >= 0.3) -> [200, 40, 20], NOT backTri's [40, 120, 190]!
+    expect(projSmooth.triStatus[13]).toBe(2);
+    expect(projSmooth.triStatus[12]).toBe(2);
+    expect([
+      projSmooth.filledColors[13 * 3],
+      projSmooth.filledColors[13 * 3 + 1],
+      projSmooth.filledColors[13 * 3 + 2],
+    ]).toEqual([200, 40, 20]);
+    expect([
+      projSmooth.filledColors[12 * 3],
+      projSmooth.filledColors[12 * 3 + 1],
+      projSmooth.filledColors[12 * 3 + 2],
+    ]).toEqual([200, 40, 20]);
+
+    // Occlusion check: if Top view's depthBuffer has an occluder closer than Top centroid, Top is rejected
+    const topView = renderSyntheticOrthoView(cube, 'Top', () => [220, 180, 30]);
+    const topTriIdx = Array.from({ length: 12 }, (_, t) => t).find(
+      (t) => computePerTriangleNormals(cube.positions)[t * 3 + 2] > 0.9
+    )!;
+    {
+      const o = topTriIdx * 9;
+      const cx = (cube.positions[o] + cube.positions[o + 3] + cube.positions[o + 6]) / 3;
+      const cy = (cube.positions[o + 1] + cube.positions[o + 4] + cube.positions[o + 7]) / 3;
+      const cz = (cube.positions[o + 2] + cube.positions[o + 5] + cube.positions[o + 8]) / 3;
+      const m = topView.cameraMatrix!;
+      const cw = m[3] * cx + m[7] * cy + m[11] * cz + m[15];
+      const px = Math.floor(((m[0] * cx + m[4] * cy + m[8] * cz + m[12]) / cw * 0.5 + 0.5) * 64);
+      const py = Math.floor((0.5 - 0.5 * ((m[1] * cx + m[5] * cy + m[9] * cz + m[13]) / cw)) * 64);
+      const pIdx = py * 64 + px;
+      topView.idBuffer[pIdx] = 9999; // another frontmost surface
+      topView.depthBuffer[pIdx] = 0.05; // strictly closer in front of c
+    }
+    const occludedProj = backProjectAndFillMeshColors(cube, [topView]);
+    expect(occludedProj.rawAssigned[topTriIdx]).toBe(0); // rejected due to occlusion, no neighbour copy!
+
+    // Uniform scale + translation alignment aligns shifted/zoomed silhouette bbox before IoU + sampling
+    const AW = 128;
+    const AH = 128;
+    const alignIdBuf = new Uint32Array(AW * AH);
+    const shiftedImpRgba = new Uint8ClampedArray(AW * AH * 4);
+    for (let i = 0; i < AW * AH; i++) {
+      shiftedImpRgba[i * 4] = 240;
+      shiftedImpRgba[i * 4 + 1] = 240;
+      shiftedImpRgba[i * 4 + 2] = 240;
+      shiftedImpRgba[i * 4 + 3] = 255;
+    }
+    // Rendered ID bbox: [20..99, 24..103] (80x80)
+    for (let y = 24; y <= 103; y++) {
+      for (let x = 20; x <= 99; x++) {
+        alignIdBuf[y * AW + x] = 1;
+      }
+    }
+    // Imported silhouette shrunk 0.5x and shifted: [50..89, 10..49] (40x40) with pure color [245, 159, 75]
+    for (let y = 10; y <= 49; y++) {
+      for (let x = 50; x <= 89; x++) {
+        const o = (y * AW + x) * 4;
+        shiftedImpRgba[o] = 245;
+        shiftedImpRgba[o + 1] = 159;
+        shiftedImpRgba[o + 2] = 75;
+      }
+    }
+    const rawIoU = computeRegistrationIoU(shiftedImpRgba, alignIdBuf).iou;
+    expect(rawIoU).toBeLessThan(0.35);
+    const alignedRes = alignImportedImageToSilhouette(shiftedImpRgba, AW, AH, alignIdBuf);
+    expect(alignedRes.applied).toBe(true);
+    expect(alignedRes.scale).toBeCloseTo(2, 5);
+    expect(alignedRes.importedBox).toEqual({ minX: 50, minY: 10, maxX: 89, maxY: 49, width: 40, height: 40 });
+    expect(alignedRes.renderedBox).toEqual({ minX: 20, minY: 24, maxX: 99, maxY: 103, width: 80, height: 80 });
+    const alignedIoU = computeRegistrationIoU(alignedRes.rgba, alignIdBuf).iou;
+    expect(alignedIoU).toBeCloseTo(1, 5);
+    expect(diagA.acceptedPixels + proj.viewDiagnosticsByRowId['view-back'].acceptedPixels).toBe(
+      proj.totalAcceptedPixels
+    );
+    expect(diagA.zeroAcceptedReason).toBeUndefined();
+
+    // Single-view winner exclusivity (highest dot(n, v) wins; second view is never mixed in)
+    const tiltedTri: typeof cube = {
+      ...cube,
+      positions: new Float32Array([0, 0, 0, 0, 0, 10, -3, 4, 0]),
+      faceToolheads: new Uint8Array(1),
+      faceParts: new Uint32Array(1),
+      name: 'tilted',
+    };
+    const vLeftTilted = renderSyntheticOrthoView(tiltedTri, 'Left', () => [200, 40, 20]);
+    const vFrontTilted = renderSyntheticOrthoView(tiltedTri, 'Front', () => [40, 120, 190]);
+    const winnerProj = backProjectAndFillMeshColors(tiltedTri, [vFrontTilted, vLeftTilted]);
+    expect(winnerProj.assignedCount).toBe(1);
+    expect(winnerProj.perViewAssignedCounts.find((v) => v.viewLabel === 'Left')?.count).toBe(1);
+    expect(winnerProj.perViewAssignedCounts.find((v) => v.viewLabel === 'Front')?.count).toBe(0);
+    // Exact Left color [200, 40, 20], zero mixing from Front [40, 120, 190]
+    expect(winnerProj.rawColors[0]).toBe(200);
+    expect(winnerProj.rawColors[1]).toBe(40);
+    expect(winnerProj.rawColors[2]).toBe(20);
+
+    // Pure background pixels (max-channel dist from #F0F0F0 <= 6) accept 0 pixels
+    const W = 24;
+    const H = 24;
+    const bgOnlyRgba = new Uint8ClampedArray(W * H * 4);
+    for (let i = 0; i < W * H; i++) {
+      bgOnlyRgba[i * 4] = 244;
+      bgOnlyRgba[i * 4 + 1] = 240;
+      bgOnlyRgba[i * 4 + 2] = 236; // max-channel diff = 4 <= 6
+      bgOnlyRgba[i * 4 + 3] = 255;
+    }
+    const bgIdBuf = new Uint32Array(W * H).fill(1);
+    const zeroProj = backProjectAndFillMeshColors(cube, [
+      { rowId: 'view-bg', viewName: 'Front', idBuffer: bgIdBuf, rgba: bgOnlyRgba, width: W, height: H },
+    ]);
+    const diagBg = zeroProj.viewDiagnosticsByRowId['view-bg'];
+    expect(diagBg.acceptedPixels).toBe(0);
+    expect(diagBg.zeroAcceptedReason).toContain('Zero triangles won this view');
+
+    // Model-owned triangleSlot persistence + non-throwing length mismatch validation
+    const withSlots = cloneMeshData({
+      ...cube,
+      triangleSlot: new Uint8Array(12).fill(2),
+    });
+    expect(withSlots.triangleSlot).toBeDefined();
+    expect(checkTriangleSlotLength(withSlots)).toBe(true);
+    const brokenSlots = { ...withSlots, triangleSlot: new Uint8Array(5) };
+    const mismatch = validateTriangleSlotLength(brokenSlots.triangleSlot, 12, 'test');
+    expect(mismatch.valid).toBe(false);
+    expect(mismatch.error).toMatch(/triangleSlot length/);
+    expect(() => checkTriangleSlotLength(brokenSlots)).not.toThrow();
+    expect(checkTriangleSlotLength(brokenSlots)).toBe(false);
+
+    // 2px eroded model mask rejects projected centroid within 2px of background edge
+    const edgeView = renderSyntheticOrthoView(cube, 'Front', () => [200, 40, 20]);
+    const oFront = frontTriIdx * 9;
+    const fcx = (cube.positions[oFront] + cube.positions[oFront + 3] + cube.positions[oFront + 6]) / 3;
+    const fcy = (cube.positions[oFront + 1] + cube.positions[oFront + 4] + cube.positions[oFront + 7]) / 3;
+    const fcz = (cube.positions[oFront + 2] + cube.positions[oFront + 5] + cube.positions[oFront + 8]) / 3;
+    const fm = edgeView.cameraMatrix!;
+    const fcw = fm[3] * fcx + fm[7] * fcy + fm[11] * fcz + fm[15];
+    const fpx = Math.floor(((fm[0] * fcx + fm[4] * fcy + fm[8] * fcz + fm[12]) / fcw * 0.5 + 0.5) * 64);
+    const fpy = Math.floor((0.5 - 0.5 * ((fm[1] * fcx + fm[5] * fcy + fm[9] * fcz + fm[13]) / fcw)) * 64);
+    // Clear an ID hole 1px adjacent to projected centroid -> outside 2px-eroded mask!
+    edgeView.idBuffer[fpy * 64 + (fpx + 1)] = 0;
+    const edgeProj = backProjectAndFillMeshColors(cube, [edgeView]);
+    expect(edgeProj.rawAssigned[frontTriIdx]).toBe(0);
+
+    // 5. RLE ID buffer compression lossless round-trip + deterministic file hash
+    const rawIds = new Uint32Array(4096);
+    rawIds.fill(42, 100, 500);
+    rawIds[501] = 123456;
+    rawIds.fill(7, 2000, 3500);
+    const compressed = compressIdBufferRle(rawIds);
+    expect(compressed.byteLength).toBeLessThan(rawIds.byteLength);
+    const restored = decompressIdBufferRle(compressed, rawIds.length);
+    expect(restored).toEqual(rawIds);
+
+    expect(computeMeshFileHash(cube.positions)).toBe(computeMeshFileHash(cube.positions));
+  });
+
+  it('AI Assist Color Reduction runs weighted CIELAB k-means, merges close/tiny clusters, seeds T0-T3 at delta-E 0, swaps 1:1, and retains pins', () => {
+    // Build a 12-triangle cube and assign 3 distinct albedo colors plus 2 close shades < 10 delta-E
+    const cube = createPrimitiveMeshData('cube', 20, 0); // 12 triangles of equal area
+    const filledColors = new Float32Array(12 * 3);
+    const triStatus = new Uint8Array(12).fill(1);
+    const rawColors = new Float32Array(12 * 3);
+    const sampleCounts = new Uint32Array(12).fill(10);
+
+    // 4 tris brown (#8B4A2B = 139,74,43), 4 tris dark (#1E1E22 = 30,30,34),
+    // 2 tris white (#F2EFE8 = 242,239,232), 2 tris nearly-identical off-white (#EFECE4 = 239,236,228 -> < 3 delta-E!)
+    const paletteSet: Array<[number, number, number]> = [
+      [139, 74, 43],
+      [139, 74, 43],
+      [139, 74, 43],
+      [139, 74, 43],
+      [30, 30, 34],
+      [30, 30, 34],
+      [30, 30, 34],
+      [30, 30, 34],
+      [242, 239, 232],
+      [242, 239, 232],
+      [239, 236, 228],
+      [239, 236, 228],
+    ];
+    for (let t = 0; t < 12; t++) {
+      filledColors[t * 3] = paletteSet[t][0];
+      filledColors[t * 3 + 1] = paletteSet[t][1];
+      filledColors[t * 3 + 2] = paletteSet[t][2];
+    }
+    rawColors.set(filledColors);
+
+    const mockProj = {
+      totalTriangles: 12,
+      sampleCounts,
+      rawColors,
+      rawAssigned: new Uint8Array(12).fill(1),
+      lowConfidenceMask: new Uint8Array(12),
+      filledColors,
+      triStatus,
+      assignedCount: 12,
+      preFillUnassignedCount: 0,
+      filledCount: 0,
+      stillUnassignedCount: 0,
+      shadowRejectedCount: 0,
+      lowConfidenceCount: 0,
+      assignedPercent: 100,
+      preFillUnassignedPercent: 0,
+      filledPercent: 0,
+      stillUnassignedPercent: 0,
+      unassignedAreaPercent: 0,
+      perViewAssignedCounts: [],
+      totalAcceptedPixels: 120,
+      viewDiagnostics: [],
+      viewDiagnosticsByRowId: {},
+    };
+
+    const red = reduceMeshAlbedoColors(cube, mockProj);
+    // Two close off-whites merged (< 10 delta-E), leaving 3 distinct clusters!
+    expect(red.clusters.length).toBe(3);
+    expect(red.clusters.length).toBeLessThanOrEqual(4);
+    for (let i = 0; i < red.clusters.length; i++) {
+      expect(red.clusters[i].areaPercent).toBeGreaterThanOrEqual(1);
+      for (let j = i + 1; j < red.clusters.length; j++) {
+        expect(
+          deltaE76(red.clusters[i].centroidLab, red.clusters[j].centroidLab)
+        ).toBeGreaterThanOrEqual(10);
+      }
+    }
+    const areaSum = red.clusters.reduce((s, c) => s + c.areaPercent, 0);
+    expect(areaSum).toBeCloseTo(100, 5);
+
+    // Seed T0..T3 from clusters -> every row sits at delta-E 0!
+    const seededHexes = seedToolheadHexesFromClusters(red.clusters);
+    const assign0 = assignClustersToToolheads(red, seededHexes, {});
+    expect(assign0.rows.length).toBe(3);
+    for (const r of assign0.rows) {
+      expect(r.deltaE).toBeCloseTo(0, 1);
+    }
+    // No two clusters share a toolhead
+    expect(new Set(assign0.clusterToToolhead).size).toBe(assign0.rows.length);
+
+    // Assigning cluster 1 to occupied cluster 0's toolhead keeps BOTH rows in place,
+    // preserves all area percentages, sets cluster 1's colour to T0's slot colour,
+    // and reports distinct toolheadsInUseCount = 2 instead of 3!
+    const th0 = assign0.clusterToToolhead[0];
+    const assignedRes = assignClusterToToolheadSlot(
+      assign0.clusterToToolhead,
+      1,
+      th0,
+      { 0: th0 }
+    );
+    expect(assignedRes.nextMapping).toEqual([0, 0, 2]);
+    const builtAfterSameSlot = buildAssignmentResultFromMapping(
+      red,
+      assignedRes.nextMapping,
+      seededHexes,
+      assignedRes.nextPinnedMap
+    );
+    expect(builtAfterSameSlot.rows.length).toBe(3); // no row removed!
+    expect(builtAfterSameSlot.rows[0].areaPercent).toBeCloseTo(red.clusters[0].areaPercent, 4);
+    expect(builtAfterSameSlot.rows[1].areaPercent).toBeCloseTo(red.clusters[1].areaPercent, 4);
+    expect(builtAfterSameSlot.rows[1].toolheadHex).toBe(seededHexes[0]); // cluster 1 renders in T0 color
+    expect(builtAfterSameSlot.toolheadsInUseCount).toBe(2); // distinct slots {0, 2}!
+
+    // Pin row 0 to T2 and re-cluster -> row keeps pinned T2!
+    const assignPinned = assignClustersToToolheads(red, seededHexes, { 0: 2 });
+    const pinsCarried = carryPinsAcrossRecluster(assignPinned.rows, red.clusters);
+    expect(pinsCarried[0]).toBe(2);
+    const reAssigned = assignClustersToToolheads(red, seededHexes, pinsCarried);
+    expect(reAssigned.rows[0].toolhead).toBe(2);
+
+    // Reconciling shared printer toolheads:
+    // 1) First run sets Custom T0..T2 exact colors & keeps filament material unchanged
+    const baseSlots = DEFAULT_TOOLHEADS.map((t) => ({ ...t }));
+    const firstRec = reconcileToolheadsWithReduction(baseSlots, red, {}, true);
+    expect(firstRec.nextSlots[0].color).toBe(red.clusters[0].hex);
+    expect(firstRec.nextSlots[0].name).toBe('Custom T0');
+    expect(firstRec.nextSlots[0].filament).toBe(baseSlots[0].filament);
+    expect(firstRec.nextSlots[3].color).toBe(baseSlots[3].color); // unused slot untouched
+
+    // 2) User edits slot 0 & pins cluster 0 to T0, then re-runs reduction ->
+    // pinned slot 0 keeps user's custom hex, while unpinned slots reset to centroids
+    firstRec.nextSlots[0].color = '#AA1122';
+    firstRec.nextSlots[1].color = '#00FF00';
+    const reRec = reconcileToolheadsWithReduction(firstRec.nextSlots, red, { 0: 0 }, false);
+    expect(reRec.nextSlots[0].color).toBe('#AA1122'); // pinned -> kept!
+    expect(reRec.nextSlots[1].color).toBe(red.clusters[1].hex); // unpinned -> reset to centroid!
+  });
+
+  it('AI Assist Shadow-pair merge combines darker shadow band into lighter centroid and 3MF export writes only in-use basematerials with p1=p2=p3', async () => {
+    // Shadow-pair merge: bright horse brown + shadowed darker horse brown (dL~16, da<8, db<8) + dark mane
+    const cube = createPrimitiveMeshData('cube', 20, 0); // 12 triangles
+    const filledColors = new Float32Array(12 * 3);
+    const triStatus = new Uint8Array(12).fill(1);
+    const rawColors = new Float32Array(12 * 3);
+    const sampleCounts = new Uint32Array(12).fill(10);
+    // 6 tris light brown [155, 86, 52], 3 tris shadowed brown [112, 58, 32] (same chroma, L ~15 darker), 3 tris mane [30, 30, 34]
+    const cols: Array<[number, number, number]> = [
+      [155, 86, 52], [155, 86, 52], [155, 86, 52], [155, 86, 52], [155, 86, 52], [155, 86, 52],
+      [112, 58, 32], [112, 58, 32], [112, 58, 32],
+      [30, 30, 34], [30, 30, 34], [30, 30, 34],
+    ];
+    for (let t = 0; t < 12; t++) {
+      filledColors[t * 3] = cols[t][0];
+      filledColors[t * 3 + 1] = cols[t][1];
+      filledColors[t * 3 + 2] = cols[t][2];
+    }
+    rawColors.set(filledColors);
+
+    const mockProj = {
+      totalTriangles: 12,
+      sampleCounts,
+      rawColors,
+      rawAssigned: new Uint8Array(12).fill(1),
+      lowConfidenceMask: new Uint8Array(12),
+      filledColors,
+      triStatus,
+      assignedCount: 12,
+      preFillUnassignedCount: 0,
+      filledCount: 0,
+      stillUnassignedCount: 0,
+      shadowRejectedCount: 0,
+      lowConfidenceCount: 0,
+      assignedPercent: 100,
+      preFillUnassignedPercent: 0,
+      filledPercent: 0,
+      stillUnassignedPercent: 0,
+      unassignedAreaPercent: 0,
+      perViewAssignedCounts: [],
+      totalAcceptedPixels: 120,
+      viewDiagnostics: [],
+      viewDiagnosticsByRowId: {},
+    };
+
+    const red = reduceMeshAlbedoColors(cube, mockProj);
+    // Distance discovery (THRESHOLD=18): 3 clusters kept intact (<= 4 toolheads, distance > 18)
+    expect(red.clusters.length).toBe(3);
+    expect(red.minDist).toBeGreaterThan(DEFAULT_CLUSTER_THRESHOLD);
+    expect(red.snapRadius).toBeCloseTo(red.minDist / 2, 5);
+    const pctSum = red.clusters.reduce((s, c) => s + c.areaPercent, 0);
+    expect(pctSum).toBeCloseTo(100, 5);
+
+    // 3MF Export with 3 of 4 slots in use (T2 unused): <basematerials> must list only 3 slots and p1=p2=p3=0..2
+    const sparseCube = createPrimitiveMeshData('cube', 20, 0);
+    for (let t = 0; t < 4; t++) sparseCube.faceToolheads[t] = 0;
+    for (let t = 4; t < 8; t++) sparseCube.faceToolheads[t] = 1;
+    for (let t = 8; t < 12; t++) sparseCube.faceToolheads[t] = 3; // T2 unused!
+
+    const blob = await export3MF(sparseCube, DEFAULT_TOOLHEADS, { centerOnBuildPlate: true });
+    const zip = await JSZip.loadAsync(await blob.arrayBuffer());
+    const objXml = await zip.file('3D/Objects/object_1.model')!.async('string');
+    const baseEntries = [...objXml.matchAll(/<base\s+name="([^"]+)"/g)].map((m) => m[1]);
+    expect(baseEntries.length).toBe(3);
+    expect(baseEntries.some((n) => n.startsWith('T2 '))).toBe(false);
+    // T3 is the 3rd in-use slot -> index 2, with p1="2" p2="2" p3="2"
+    expect(objXml).toContain('pid="1" p1="2" p2="2" p3="2"');
+  });
+
+  it('AI Assist keeps bright/pale/near-background model samples (rejects ONLY bg <= 6) and discovers distance clusters without dropping tiny 1% accents', () => {
+    expect(isBackgroundRgb(240, 240, 240)).toBe(true);
+    expect(isBackgroundRgb(246, 238, 242)).toBe(true); // max-channel diff = 6 -> background
+    expect(isBackgroundRgb(233, 240, 240)).toBe(false); // diff = 7 -> valid pale colour!
+    expect(isBackgroundRgb(255, 255, 255)).toBe(false); // white -> valid bright colour!
+
+    const cube = createPrimitiveMeshData('cube', 20, 0); // 12 triangles
+    const normals = computePerTriangleNormals(cube.positions);
+
+    // White (255,255,255) and pale off-white (220,215,205) are valid non-background samples!
+    const frontTri = Array.from({ length: 12 }, (_, t) => t).find((t) => normals[t * 3 + 1] < -0.9)!;
+    const whiteTri = Array.from({ length: 12 }, (_, t) => t).find(
+      (t) => t !== frontTri && normals[t * 3 + 1] < -0.9
+    )!;
+    const camF = computeAiAssistViewCamera(cube, 'Front');
+    const vpF = new THREE.Matrix4().multiplyMatrices(camF.projectionMatrix, camF.matrixWorldInverse);
+    const W = 64;
+    const H = 64;
+    const idBuf = new Uint32Array(W * H);
+    const depthBuf = new Float32Array(W * H).fill(1.0);
+    const rgba = new Uint8ClampedArray(W * H * 4);
+    for (let i = 0; i < W * H; i++) {
+      rgba[i * 4] = 240; rgba[i * 4 + 1] = 240; rgba[i * 4 + 2] = 240; rgba[i * 4 + 3] = 255;
+    }
+    const rasterTri = (t: number, r: number, g: number, b: number) => {
+      const m = vpF.elements;
+      const o = t * 9;
+      const pts = [0, 3, 6].map((k) => {
+        const vx = cube.positions[o + k], vy = cube.positions[o + k + 1], vz = cube.positions[o + k + 2];
+        const cw = m[3] * vx + m[7] * vy + m[11] * vz + m[15];
+        return {
+          sx: ((m[0] * vx + m[4] * vy + m[8] * vz + m[12]) / cw * 0.5 + 0.5) * W,
+          sy: (0.5 - 0.5 * ((m[1] * vx + m[5] * vy + m[9] * vz + m[13]) / cw)) * H,
+          d: ((m[2] * vx + m[6] * vy + m[10] * vz + m[14]) / cw) * 0.5 + 0.5,
+        };
+      });
+      const minX = Math.max(0, Math.floor(Math.min(pts[0].sx, pts[1].sx, pts[2].sx)));
+      const maxX = Math.min(W - 1, Math.ceil(Math.max(pts[0].sx, pts[1].sx, pts[2].sx)));
+      const minY = Math.max(0, Math.floor(Math.min(pts[0].sy, pts[1].sy, pts[2].sy)));
+      const maxY = Math.min(H - 1, Math.ceil(Math.max(pts[0].sy, pts[1].sy, pts[2].sy)));
+      const den = (pts[1].sy - pts[2].sy) * (pts[0].sx - pts[2].sx) + (pts[2].sx - pts[1].sx) * (pts[0].sy - pts[2].sy);
+      for (let py = minY; py <= maxY; py++) {
+        for (let px = minX; px <= maxX; px++) {
+          const w0 = ((pts[1].sy - pts[2].sy) * (px + 0.5 - pts[2].sx) + (pts[2].sx - pts[1].sx) * (py + 0.5 - pts[2].sy)) / den;
+          const w1 = ((pts[2].sy - pts[0].sy) * (px + 0.5 - pts[2].sx) + (pts[0].sx - pts[2].sx) * (py + 0.5 - pts[2].sy)) / den;
+          const w2 = 1 - w0 - w1;
+          if (w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4) continue;
+          const idx = py * W + px;
+          idBuf[idx] = t + 1;
+          depthBuf[idx] = w0 * pts[0].d + w1 * pts[1].d + w2 * pts[2].d;
+          rgba[idx * 4] = r; rgba[idx * 4 + 1] = g; rgba[idx * 4 + 2] = b;
+        }
+      }
+    };
+    rasterTri(frontTri, 220, 215, 205);
+    rasterTri(whiteTri, 255, 255, 255);
+
+    const proj = backProjectAndFillMeshColors(cube, [
+      {
+        viewName: 'Front',
+        idBuffer: idBuf,
+        depthBuffer: depthBuf,
+        cameraMatrix: new Float32Array(vpF.elements),
+        cameraWorldMatrix: new Float32Array(camF.matrixWorld.elements),
+        projectionMatrix: new Float32Array(camF.projectionMatrix.elements),
+        rgba,
+        width: W,
+        height: H,
+      },
+    ]);
+    expect(proj.rawAssigned[frontTri]).toBe(1);
+    expect(proj.rawAssigned[whiteTri]).toBe(1);
+    expect(proj.rawColors[whiteTri * 3]).toBe(255);
+
+    // Distance clustering keeps a tiny 1% accent color without merging it into a neighbor!
+    const tinyPos = new Float32Array(100 * 9);
+    for (let i = 0; i < 100; i++) {
+      const x = i * 2;
+      tinyPos.set([x, 0, 0, x + 1, 0, 0, x, 1, 0], i * 9);
+    }
+    const tinyColors = new Float32Array(100 * 3);
+    const tinyStatus = new Uint8Array(100).fill(1);
+    for (let t = 0; t < 100; t++) {
+      if (t === 99) {
+        // 1% vivid cyan accent!
+        tinyColors[t * 3] = 10; tinyColors[t * 3 + 1] = 220; tinyColors[t * 3 + 2] = 240;
+      } else {
+        tinyColors[t * 3] = 139; tinyColors[t * 3 + 1] = 74; tinyColors[t * 3 + 2] = 43;
+      }
+    }
+    const tinyRed = reduceMeshAlbedoColorsFromBuffers(
+      tinyPos,
+      tinyColors,
+      tinyStatus,
+      undefined,
+      null,
+      null,
+      tinyStatus,
+      null,
+      DEFAULT_CLUSTER_THRESHOLD
+    );
+    expect(tinyRed.clusters.length).toBe(2);
+    expect(tinyRed.clusters[1].areaPercent).toBeCloseTo(1, 3);
+    expect(tinyRed.minDist).toBe(computePaletteMinDist(tinyRed.palette));
+    expect(tinyRed.snapRadius).toBeCloseTo(computeDerivedSnapRadius(tinyRed.palette), 5);
+
+    // Per-view log format `[samples view=front] slot0 ... slot1 ...`
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => logs.push(args.map(String).join(' '));
+    try {
+      logViewSlotSamples(
+        [{ viewName: 'Front', idBuffer: idBuf, rgba, width: W, height: H }],
+        new Int8Array(12).fill(0),
+        2
+      );
+      expect(logs.some((l) => /^\[samples view=front\] slot0 \d+ slot1 \d+$/.test(l))).toBe(true);
+    } finally {
+      console.log = origLog;
+    }
+
+    // More than 4 clusters (> 4 toolhead slots) merges closest pair first down to 4
+    const fiveColors = new Float32Array(100 * 3);
+    for (let t = 0; t < 100; t++) {
+      if (t < 25) fiveColors.set([20, 20, 20], t * 3);
+      else if (t < 50) fiveColors.set([220, 40, 40], t * 3);
+      else if (t < 75) fiveColors.set([40, 200, 40], t * 3);
+      else if (t < 90) fiveColors.set([40, 60, 220], t * 3);
+      else fiveColors.set([40, 82, 220], t * 3); // closest pair to [40, 60, 220] (dist=22) -> merges cleanly!
+    }
+    const capped = reduceMeshAlbedoColorsFromBuffers(
+      tinyPos,
+      fiveColors,
+      tinyStatus,
+      undefined,
+      null,
+      null,
+      tinyStatus,
+      null,
+      18,
+      4
+    );
+    expect(capped.clusters.length).toBe(4);
+    expect(capped.clusters.reduce((s, c) => s + c.areaPercent, 0)).toBeCloseTo(100, 4);
+  });
+
+  it('AI Assist one source of truth: hand tools write triangleSlot + triangleManual, survive re-cluster until cleared, undo per stroke, and export reads triangleSlot', async () => {
+    const mesh = createPrimitiveMeshData('cube', 20, 0);
+    mesh.triangleSlot = new Uint8Array(12).fill(0);
+    mesh.triangleManual = new Uint8Array(12);
+    const proj = backProjectAndFillMeshColors(mesh, []);
+    // Inject synthetic albedo across all 12 tris so cluster reduction succeeds
+    for (let t = 0; t < 12; t++) {
+      proj.triStatus[t] = 1;
+      proj.filledColors[t * 3] = t < 6 ? 180 : 40;
+      proj.filledColors[t * 3 + 1] = t < 6 ? 90 : 120;
+      proj.filledColors[t * 3 + 2] = t < 6 ? 40 : 200;
+    }
+
+    const preStroke = cloneMeshData(mesh);
+    const normals = computePerTriangleNormals(mesh.positions);
+    const p0x = (mesh.positions[0] + mesh.positions[3] + mesh.positions[6]) / 3;
+    const p0y = (mesh.positions[1] + mesh.positions[4] + mesh.positions[7]) / 3;
+    const p0z = (mesh.positions[2] + mesh.positions[5] + mesh.positions[8]) / 3;
+    const painted = paintSphereBrushBVH(
+      mesh,
+      null,
+      normals,
+      new THREE.Vector3(p0x, p0y, p0z),
+      new THREE.Vector3(normals[0], normals[1], normals[2]),
+      1.0,
+      45,
+      3
+    );
+    expect(painted).toBe(true);
+    expect(mesh.triangleSlot?.[0]).toBe(3);
+    expect(mesh.triangleManual?.[0]).toBe(1);
+    // Per-stroke undo snapshot retains pre-stroke AI slots & un-marked manual state
+    expect(preStroke.triangleSlot?.[0]).toBe(0);
+    expect(preStroke.triangleManual?.[0]).toBe(0);
+
+    // Re-cluster excludes manual triangles from assignment
+    const redManual = reduceMeshAlbedoColors(mesh, proj);
+    expect(redManual.triCluster[0]).toBe(-1);
+    expect(redManual.triCluster[6]).toBeGreaterThanOrEqual(0);
+
+    // Clear manual edits allows re-cluster to reassign triangle 0
+    mesh.triangleManual!.fill(0);
+    const redCleared = reduceMeshAlbedoColors(mesh, proj);
+    expect(redCleared.triCluster[0]).toBeGreaterThanOrEqual(0);
+
+    // Smart Fill, Precision Edit, Range Paint, Texture Paint all update triangleSlot + triangleManual
+    const precisionChanged = applyPrecisionEditTriangles(mesh, [1], 2, false);
+    expect(precisionChanged).toEqual([1]);
+    expect(mesh.triangleSlot?.[1]).toBe(2);
+    expect(mesh.triangleManual?.[1]).toBe(1);
+
+    const rangeChanged = applyAxisRangePaint(
+      mesh,
+      [{ id: 'r1', min: -20, max: 20, toolhead: 1 }],
+      'z'
+    );
+    expect(rangeChanged).toBe(true);
+    expect(mesh.triangleSlot?.[2]).toBe(1);
+    expect(mesh.triangleManual?.[2]).toBe(1);
+
+    // export3MF reads triangleSlot even if faceToolheads was left at default 0
+    const exportMesh = createPrimitiveMeshData('cube', 20, 0);
+    exportMesh.triangleSlot = new Uint8Array(12).fill(0);
+    exportMesh.triangleSlot[0] = 2;
+    const outBlob = await export3MF(exportMesh, DEFAULT_TOOLHEADS, { centerOnBuildPlate: true });
+    const outZip = await JSZip.loadAsync(await outBlob.arrayBuffer());
+    const objXml = await outZip.file('3D/Objects/object_1.model')!.async('string');
+    const p1Vals = Array.from(objXml.matchAll(/p1="(\d+)"/g)).map((m) => Number(m[1]));
+    expect(new Set(p1Vals).size).toBe(2);
+  });
+
+  it('supports Int8Array -1 assignment buffer on model reset and shields manualMarks during back-projection & fill', async () => {
+    const mesh = createPrimitiveMeshData('cube', 20, 1);
+    mesh.triangleSlot = new Int8Array(12).fill(-1);
+    mesh.triangleSlot[0] = 2;
+
+    const cloned = cloneMeshData(mesh);
+    expect(cloned.triangleSlot).toBeInstanceOf(Int8Array);
+    expect(cloned.triangleSlot?.[1]).toBe(-1);
+    expect(cloned.triangleSlot?.[0]).toBe(2);
+    expect(validateTriangleSlotLength(cloned.triangleSlot, 12, 'reset').valid).toBe(true);
+
+    // export3MF maps -1 back to faceToolheads (1) without underflowing to 255
+    const outBlob = await export3MF(cloned, DEFAULT_TOOLHEADS, { centerOnBuildPlate: true });
+    const outZip = await JSZip.loadAsync(await outBlob.arrayBuffer());
+    const objXml = await outZip.file('3D/Objects/object_1.model')!.async('string');
+    const p1Vals = Array.from(objXml.matchAll(/p1="(\d+)"/g)).map((m) => Number(m[1]));
+    expect(p1Vals[0]).toBe(1); // T2 -> index 1 when slots used are [T1, T2]
+    expect(new Set(p1Vals).size).toBe(2);
+
+    // Manual marks are skipped by single-view back-projection
+    const manualNormals = computePerTriangleNormals(mesh.positions);
+    const manualPair = Array.from({ length: 12 }, (_, t) => t).filter((t) => manualNormals[t * 3 + 1] < -0.9);
+    const triManual0 = manualPair[0];
+    const triFree1 = manualPair[1];
+    const camM = computeAiAssistViewCamera(mesh, 'Front');
+    const vpM = new THREE.Matrix4().multiplyMatrices(camM.projectionMatrix, camM.matrixWorldInverse);
+    const WM = 64;
+    const HM = 64;
+    const idBufM = new Uint32Array(WM * HM);
+    const depthBufM = new Float32Array(WM * HM).fill(1.0);
+    const rgbaM = new Uint8ClampedArray(WM * HM * 4);
+    for (let i = 0; i < WM * HM; i++) {
+      rgbaM[i * 4] = 240; rgbaM[i * 4 + 1] = 240; rgbaM[i * 4 + 2] = 240; rgbaM[i * 4 + 3] = 255;
+    }
+    for (const t of manualPair) {
+      const m = vpM.elements;
+      const o = t * 9;
+      const pts = [0, 3, 6].map((k) => {
+        const vx = mesh.positions[o + k], vy = mesh.positions[o + k + 1], vz = mesh.positions[o + k + 2];
+        const cw = m[3] * vx + m[7] * vy + m[11] * vz + m[15];
+        return {
+          sx: ((m[0] * vx + m[4] * vy + m[8] * vz + m[12]) / cw * 0.5 + 0.5) * WM,
+          sy: (0.5 - 0.5 * ((m[1] * vx + m[5] * vy + m[9] * vz + m[13]) / cw)) * HM,
+          d: ((m[2] * vx + m[6] * vy + m[10] * vz + m[14]) / cw) * 0.5 + 0.5,
+        };
+      });
+      const minX = Math.max(0, Math.floor(Math.min(pts[0].sx, pts[1].sx, pts[2].sx)));
+      const maxX = Math.min(WM - 1, Math.ceil(Math.max(pts[0].sx, pts[1].sx, pts[2].sx)));
+      const minY = Math.max(0, Math.floor(Math.min(pts[0].sy, pts[1].sy, pts[2].sy)));
+      const maxY = Math.min(HM - 1, Math.ceil(Math.max(pts[0].sy, pts[1].sy, pts[2].sy)));
+      const den = (pts[1].sy - pts[2].sy) * (pts[0].sx - pts[2].sx) + (pts[2].sx - pts[1].sx) * (pts[0].sy - pts[2].sy);
+      for (let py = minY; py <= maxY; py++) {
+        for (let px = minX; px <= maxX; px++) {
+          const w0 = ((pts[1].sy - pts[2].sy) * (px + 0.5 - pts[2].sx) + (pts[2].sx - pts[1].sx) * (py + 0.5 - pts[2].sy)) / den;
+          const w1 = ((pts[2].sy - pts[0].sy) * (px + 0.5 - pts[2].sx) + (pts[0].sx - pts[2].sx) * (py + 0.5 - pts[2].sy)) / den;
+          const w2 = 1 - w0 - w1;
+          if (w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4) continue;
+          const idx = py * WM + px;
+          idBufM[idx] = t + 1;
+          depthBufM[idx] = w0 * pts[0].d + w1 * pts[1].d + w2 * pts[2].d;
+          rgbaM[idx * 4] = t === triManual0 ? 200 : 40;
+          rgbaM[idx * 4 + 1] = t === triManual0 ? 80 : 180;
+          rgbaM[idx * 4 + 2] = t === triManual0 ? 40 : 90;
+        }
+      }
+    }
+    const manualMarks = new Map<number, number>([[triManual0, 3]]);
+    const proj = backProjectAndFillMeshColors(
+      mesh,
+      [{
+        viewName: 'Front',
+        idBuffer: idBufM,
+        depthBuffer: depthBufM,
+        cameraMatrix: new Float32Array(vpM.elements),
+        cameraWorldMatrix: new Float32Array(camM.matrixWorld.elements),
+        projectionMatrix: new Float32Array(camM.projectionMatrix.elements),
+        rgba: rgbaM,
+        width: WM,
+        height: HM,
+      }],
+      1,
+      manualMarks
+    );
+    expect(proj.triStatus[triManual0]).toBe(0);
+    expect(proj.rawAssigned[triManual0]).toBe(0);
+    expect(proj.triStatus[triFree1]).toBe(1);
+    expect(proj.rawAssigned[triFree1]).toBe(1);
+  });
+
+  it('multi-source BFS fill writes only discrete palette slots, snaps via max-channel distance, breaks ties by sample count, and asserts slot subset', () => {
+    // 1. Exact RGB snapping & max-channel snapToPalette
+    const snapped = buildSnappedPalette([
+      [139.4, 74.6, 43.2],
+      [29.6, 30.1, 34.4],
+      '#F2EFE8',
+    ]);
+    expect(snapped).toEqual([
+      [139, 75, 43],
+      [30, 30, 34],
+      [242, 239, 232],
+    ]);
+    // Max-channel metric: (145, 76, 48) is max-diff 6 from [139,75,43], >> diff from other palette entries
+    expect(snapToPalette([145, 76, 48], snapped)).toBe(0);
+    // Max-channel metric test against equidistant Euclidean vs smaller max-channel
+    // Palette A = [100, 100, 100], Palette B = [125, 115, 115]; query [114, 114, 114]:
+    // dist(A)=14, dist(B)=11 -> B wins
+    expect(
+      snapToPalette([114, 114, 114], [
+        [100, 100, 100],
+        [125, 115, 115],
+      ])
+    ).toBe(1);
+
+    // 2. Chain of 3 adjacent triangles in one quad strip: [t0] -- [t1] -- [t2]
+    // Seed t0 -> slot 2 (10 samples) and t2 -> slot 0 (50 samples).
+    // t1 is at equal graph distance 1 from both t0 and t2, so higher sample count (t2, 50 > 10) must win!
+    const pos = new Float32Array([
+      // t0: x in [0,10], y in [0,10]
+      0, 0, 0, 10, 0, 0, 10, 10, 0,
+      // t1 shares edge (10,0,0)-(10,10,0) with t0 and edge (10,10,0)-(20,10,0) with t2
+      10, 0, 0, 20, 10, 0, 10, 10, 0,
+      // t2 shares edge (10,10,0)-(20,10,0) with t1
+      10, 10, 0, 20, 10, 0, 15, 20, 0,
+    ]);
+    const slots = new Int8Array([-1, -1, -1]);
+    slots[0] = 2;
+    slots[2] = 0;
+    const seededMask = new Uint8Array([1, 0, 1]);
+    const sampleCounts = new Uint32Array([10, 0, 50]);
+
+    const res = fillSlotsMultiSourceBFS({
+      positions: pos,
+      slots,
+      seededMask,
+      sampleCounts,
+      validPaletteIndices: [0, 2],
+    });
+    expect(res.filledCount).toBe(1);
+    expect(res.stillUnassignedCount).toBe(0);
+    expect(res.invalidValues).toEqual([]);
+    expect(slots[1]).toBe(0); // Tie broken by higher sample count (50 vs 10)
+
+    // 3. Assertion warns if an out-of-palette slot is present
+    const badSlots = new Int8Array([0, 3, 2]);
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(' '));
+    try {
+      const invalid = assertSlotsInPalette(badSlots, [0, 2]);
+      expect(invalid).toEqual([3]);
+      expect(warnings.length).toBe(1);
+      expect(warnings[0]).toContain('3');
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  it('freezes per-triangle colours on Apply, reports uncolored triangles, keeps indices across transforms, and detects capture pose restoration', () => {
+    const badge = createGeometricBadgeSample();
+    const triCount = Math.floor(badge.positions.length / 9);
+    const capturePos = new Float32Array(badge.positions);
+
+    const slots = new Int8Array(triCount);
+    slots.fill(0);
+    slots[2] = 2;
+    slots[5] = -1; // deliberately leave one triangle without slot or projection colour
+
+    const manualMask = new Uint8Array(triCount);
+    const manualMarks = new Map<number, number>([[3, 1]]);
+    slots[3] = 1;
+    manualMask[3] = 1;
+
+    const logs: string[] = [];
+    const origLog = console.log;
+    console.log = (...args: unknown[]) => logs.push(args.map(String).join(' '));
+    let snap: ReturnType<typeof freezeProjectionTriangleColors>;
+    try {
+      snap = freezeProjectionTriangleColors({
+        triCount,
+        projectionData: null,
+        mode: 'toolheads',
+        showUnassigned: false,
+        forceRawFallback: false,
+        slots,
+        manualMask,
+        manualMarks,
+        toolheadHexes: ['#AA1122', '#11AA22', '#2244EE', '#FFFFFF'],
+      });
+    } finally {
+      console.log = origLog;
+    }
+
+    expect(snap.triCount).toBe(triCount);
+    expect(snap.coloredCount).toBe(triCount - 1);
+    expect(snap.uncoloredCount).toBe(1);
+    expect(snap.hasUncoloredTriangles).toBe(true);
+    expect(logs.some((l) => l.includes('[apply]') && l.includes('anyUncolored=true'))).toBe(true);
+    expect([snap.colors[0], snap.colors[1], snap.colors[2]]).toEqual([0xaa, 0x11, 0x22]);
+    expect([snap.colors[2 * 3], snap.colors[2 * 3 + 1], snap.colors[2 * 3 + 2]]).toEqual([0x22, 0x44, 0xee]);
+    expect([snap.colors[3 * 3], snap.colors[3 * 3 + 1], snap.colors[3 * 3 + 2]]).toEqual([0x11, 0xaa, 0x22]);
+    expect(snap.hasColor[5]).toBe(0);
+
+    // Transform the mesh (rotate, scale, move) — triangle count and triangle indices remain 1:1
+    const transformed = moveMeshToPlatePoint(
+      scaleMeshUniform(rotateMeshAxis(badge, 'z', 45), 1.5),
+      40,
+      -25,
+      0
+    );
+    expect(Math.floor(transformed.positions.length / 9)).toBe(triCount);
+    expect(meshPositionsMatch(transformed.positions, capturePos)).toBe(false);
+
+    // Manual brush edit into frozen array survives any subsequent transform check
+    snap.colors[5 * 3] = 0x11;
+    snap.colors[5 * 3 + 1] = 0xaa;
+    snap.colors[5 * 3 + 2] = 0x22;
+    snap.hasColor[5] = 1;
+    expect([snap.colors[5 * 3], snap.colors[5 * 3 + 1], snap.colors[5 * 3 + 2]]).toEqual([0x11, 0xaa, 0x22]);
+
+    // Restoring capture positions matches original pose cleanly
+    const restored = { ...transformed, positions: new Float32Array(capturePos) };
+    expect(meshPositionsMatch(restored.positions, capturePos)).toBe(true);
+  });
+
+  it('detects mid-grey #808080 background from 8x8 corners for alignment mask, out-of-bounds fill, registration IoU, and sampling', () => {
+    const W = 128;
+    const H = 128;
+    const idBuf = new Uint32Array(W * H);
+    const imp = new Uint8ClampedArray(W * H * 4);
+    for (let i = 0; i < W * H; i++) {
+      imp[i * 4] = 128;
+      imp[i * 4 + 1] = 128;
+      imp[i * 4 + 2] = 128;
+      imp[i * 4 + 3] = 255;
+    }
+    // Rendered ID box [24..103, 24..103] (80x80)
+    for (let y = 24; y <= 103; y++) {
+      for (let x = 24; x <= 103; x++) {
+        idBuf[y * W + x] = 1;
+      }
+    }
+    // Imported foreground box shrunk 0.5x & shifted [50..89, 10..49] (40x40) in orange (#F59F4B)
+    for (let y = 10; y <= 49; y++) {
+      for (let x = 50; x <= 89; x++) {
+        const o = (y * W + x) * 4;
+        imp[o] = 245;
+        imp[o + 1] = 159;
+        imp[o + 2] = 75;
+      }
+    }
+
+    const detectedBg = detectBackgroundRgb(imp, W, H);
+    expect(detectedBg).toEqual([128, 128, 128]);
+    expect(isBackgroundRgb(128, 128, 128, detectedBg)).toBe(true);
+    expect(isBackgroundRgb(134, 122, 128, detectedBg)).toBe(true); // max diff = 6
+    expect(isBackgroundRgb(135, 128, 128, detectedBg)).toBe(false); // diff = 7 -> foreground
+    expect(isBackgroundRgb(240, 240, 240, detectedBg)).toBe(false); // old bg is foreground on #808080 image
+
+    const aligned = alignImportedImageToSilhouette(imp, W, H, idBuf);
+    expect(aligned.backgroundRgb).toEqual([128, 128, 128]);
+    expect(aligned.applied).toBe(true);
+    expect(aligned.scale).toBeCloseTo(2, 5);
+    expect(aligned.importedBox).toEqual({ minX: 50, minY: 10, maxX: 89, maxY: 49, width: 40, height: 40 });
+    expect(aligned.renderedBox).toEqual({ minX: 24, minY: 24, maxX: 103, maxY: 103, width: 80, height: 80 });
+    // Out-of-bounds pixels written during alignment use the detected [128, 128, 128] background
+    expect([aligned.rgba[0], aligned.rgba[1], aligned.rgba[2]]).toEqual([128, 128, 128]);
+
+    const reg = computeRegistrationIoU(aligned.rgba, idBuf, aligned.backgroundRgb);
+    expect(reg.iou).toBeCloseTo(1, 5);
+    expect(reg.flagged).toBe(false);
+    expect(reg.importedForegroundPixels).toBe(80 * 80);
+
+    // Standalone 2-arg computeRegistrationIoU also detects #808080 corners automatically
+    const regAuto = computeRegistrationIoU(aligned.rgba, idBuf);
+    expect(regAuto.iou).toBeCloseTo(1, 5);
+    expect(regAuto.flagged).toBe(false);
+  });
+
+  it('sample-agreement guard rejects split 3x3 boundary windows when a backup candidate view exists, and accepts on last candidate', () => {
+    // Triangle facing both Left (-X, steeper d) and Front (-Y, secondary d > 0.2)
+    const tiltedTri = {
+      name: 'tilted-agreement',
+      positions: new Float32Array([0, 0, 0, 0, 0, 10, -3, 4, 0]),
+      faceToolheads: new Uint8Array(1),
+      faceParts: new Uint32Array(1),
+    };
+    const renderView = (viewName: 'Left' | 'Front', rgb: [number, number, number]) => {
+      const size = 128;
+      const cam = computeAiAssistViewCamera(tiltedTri, viewName);
+      const vp = new THREE.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+      const cameraMatrix = new Float32Array(vp.elements);
+      const cameraWorldMatrix = new Float32Array(cam.matrixWorld.elements);
+      const projectionMatrix = new Float32Array(cam.projectionMatrix.elements);
+      const idBuffer = new Uint32Array(size * size).fill(1);
+      const depthBuffer = new Float32Array(size * size).fill(0.5);
+      const rgba = new Uint8ClampedArray(size * size * 4);
+      for (let i = 0; i < size * size; i++) {
+        rgba[i * 4] = rgb[0];
+        rgba[i * 4 + 1] = rgb[1];
+        rgba[i * 4 + 2] = rgb[2];
+        rgba[i * 4 + 3] = 255;
+      }
+      // Clear 8x8 corners to #F0F0F0 background so corner detector identifies background
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          if ((x < 8 || x >= size - 8) && (y < 8 || y >= size - 8)) {
+            idBuffer[y * size + x] = 0;
+            const o = (y * size + x) * 4;
+            rgba[o] = 240;
+            rgba[o + 1] = 240;
+            rgba[o + 2] = 240;
+          }
+        }
+      }
+      // Compute projected centroid pixel
+      const cx = (0 + 0 - 3) / 3;
+      const cy = (0 + 0 + 4) / 3;
+      const cz = (0 + 10 + 0) / 3;
+      const cw = cameraMatrix[3] * cx + cameraMatrix[7] * cy + cameraMatrix[11] * cz + cameraMatrix[15];
+      const ndcX = (cameraMatrix[0] * cx + cameraMatrix[4] * cy + cameraMatrix[8] * cz + cameraMatrix[12]) / cw;
+      const ndcY = (cameraMatrix[1] * cx + cameraMatrix[5] * cy + cameraMatrix[9] * cz + cameraMatrix[13]) / cw;
+      const px = Math.floor((ndcX * 0.5 + 0.5) * size);
+      const py = Math.floor((0.5 - 0.5 * ndcY) * size);
+      return {
+        view: {
+          rowId: `view-${viewName.toLowerCase()}`,
+          viewName,
+          idBuffer,
+          depthBuffer,
+          cameraMatrix,
+          cameraWorldMatrix,
+          projectionMatrix,
+          rgba,
+          width: size,
+          height: size,
+        },
+        px,
+        py,
+        size,
+      };
+    };
+
+    const left = renderView('Left', [200, 40, 20]);
+    const front = renderView('Front', [40, 120, 190]);
+    // Corrupt 4 of 9 pixels around Left's projected centroid with an incompatible colour -> 5/9 = 0.556 < 0.6
+    let changed = 0;
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (changed < 4 && !(dx === 0 && dy === 0)) {
+          const o = ((left.py + dy) * left.size + (left.px + dx)) * 4;
+          left.view.rgba[o] = 20;
+          left.view.rgba[o + 1] = 220;
+          left.view.rgba[o + 2] = 210;
+          changed++;
+        }
+      }
+    }
+
+    // With Front backup available, Left (ci = 0 < candCount - 1) is rejected and Front (ci = 1) wins!
+    const fallbackProj = backProjectAndFillMeshColors(tiltedTri, [left.view, front.view]);
+    expect(fallbackProj.assignedCount).toBe(1);
+    expect([
+      fallbackProj.rawColors[0],
+      fallbackProj.rawColors[1],
+      fallbackProj.rawColors[2],
+    ]).toEqual([40, 120, 190]);
+
+    // When Left is the ONLY remaining candidate (ci === candCount - 1), allowReject = false -> accepts medoid!
+    const singleCandProj = backProjectAndFillMeshColors(tiltedTri, [left.view]);
+    expect(singleCandProj.assignedCount).toBe(1);
+    expect([
+      singleCandProj.rawColors[0],
+      singleCandProj.rawColors[1],
+      singleCandProj.rawColors[2],
+    ]).toEqual([200, 40, 20]);
   });
 });

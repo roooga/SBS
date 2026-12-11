@@ -9,7 +9,7 @@ import {
   SmartFillMode,
   ToolheadId,
 } from '../types/studio';
-import { MeshTopology } from './meshUtils';
+import { ensureModelSlotArrays, MeshTopology } from './meshUtils';
 import { getOrBuildSuperPatchGraph, segmentSmartParts } from './smartPartSegmentation';
 import { collectBorderedPartTriangles } from './partBoundaryEngine';
 
@@ -108,11 +108,14 @@ export function paintSphereBrushBVH(
     angleLimitDeg,
     allowedMask
   );
+  const { slots, manual } = ensureModelSlotArrays(mesh);
   let changed = false;
   for (let i = 0; i < selected.length; i++) {
     const t = selected[i];
-    if (mesh.faceToolheads[t] !== toolhead) {
+    if (mesh.faceToolheads[t] !== toolhead || slots[t] !== toolhead || manual[t] !== 1) {
       mesh.faceToolheads[t] = toolhead;
+      slots[t] = toolhead;
+      manual[t] = 1;
       changed = true;
     }
   }
@@ -130,6 +133,7 @@ export function applyPrecisionEditTriangles(
   eraseToOriginal: boolean,
   allowedMask: Uint8Array | null = null
 ): number[] {
+  const { slots, manual } = ensureModelSlotArrays(mesh);
   const changedTris: number[] = [];
   const orig = mesh.originalToolheads;
   const triCount = mesh.faceToolheads.length;
@@ -138,8 +142,15 @@ export function applyPrecisionEditTriangles(
     if (t < 0 || t >= triCount) continue;
     if (allowedMask && allowedMask[t] === 0) continue;
     const target = eraseToOriginal ? ((orig && t < orig.length ? orig[t] : 0) as ToolheadId) : toolhead;
-    if (mesh.faceToolheads[t] !== target) {
+    const targetManual = eraseToOriginal ? 0 : 1;
+    if (
+      mesh.faceToolheads[t] !== target ||
+      slots[t] !== target ||
+      manual[t] !== targetManual
+    ) {
       mesh.faceToolheads[t] = target;
+      slots[t] = target;
+      manual[t] = targetManual;
       changedTris.push(t);
     }
   }
@@ -381,11 +392,14 @@ export function smartFillByAngle(
     allowedMask
   );
 
+  const { slots, manual } = ensureModelSlotArrays(mesh);
   let changed = false;
   for (let i = 0; i < region.length; i++) {
     const t = region[i];
-    if (mesh.faceToolheads[t] !== toolhead) {
+    if (mesh.faceToolheads[t] !== toolhead || slots[t] !== toolhead || manual[t] !== 1) {
       mesh.faceToolheads[t] = toolhead;
+      slots[t] = toolhead;
+      manual[t] = 1;
       changed = true;
     }
   }
@@ -977,6 +991,7 @@ export function applyToolheadToTriangles(
   toolhead: ToolheadId,
   allowedMask: Uint8Array | null = null
 ): { changed: boolean; paintedCount: number } {
+  const { slots, manual } = ensureModelSlotArrays(mesh);
   const triCount = mesh.faceToolheads.length;
   let changed = false;
   let paintedCount = 0;
@@ -985,8 +1000,10 @@ export function applyToolheadToTriangles(
     if (t < 0 || t >= triCount) continue;
     if (allowedMask && allowedMask[t] === 0) continue;
     paintedCount++;
-    if (mesh.faceToolheads[t] !== toolhead) {
+    if (mesh.faceToolheads[t] !== toolhead || slots[t] !== toolhead || manual[t] !== 1) {
       mesh.faceToolheads[t] = toolhead;
+      slots[t] = toolhead;
+      manual[t] = 1;
       changed = true;
     }
   }
@@ -1152,10 +1169,14 @@ function sliceMeshAtAxisPlanes(
     return { sliced: false, nextAllowedMask: allowedMask };
   }
 
+  const hasSlots = !!(mesh.triangleSlot && mesh.triangleSlot.length === triCount);
+  const hasManual = !!(mesh.triangleManual && mesh.triangleManual.length === triCount);
   const hasOrig = !!(mesh.originalToolheads && mesh.originalToolheads.length === triCount);
   const hasParts = !!(mesh.faceParts && mesh.faceParts.length === triCount);
   const outPos: number[] = [];
   const outTh: number[] = [];
+  const outSlots: number[] = [];
+  const outManual: number[] = [];
   const outOrig: number[] = [];
   const outParts: number[] = [];
   const outMask: number[] = [];
@@ -1163,6 +1184,8 @@ function sliceMeshAtAxisPlanes(
   for (let t = 0; t < triCount; t++) {
     const i = t * 9;
     const th = mesh.faceToolheads[t] ?? 0;
+    const sl = hasSlots ? mesh.triangleSlot![t] : th;
+    const man = hasManual ? mesh.triangleManual![t] : 0;
     const oTh = hasOrig ? mesh.originalToolheads![t] : 0;
     const fp = hasParts ? mesh.faceParts![t] : 0;
     const allowed = allowedMask ? allowedMask[t] : 1;
@@ -1195,6 +1218,8 @@ function sliceMeshAtAxisPlanes(
       const [a, b, c] = polys[k];
       outPos.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
       outTh.push(th);
+      if (hasSlots) outSlots.push(sl);
+      if (hasManual) outManual.push(man);
       if (hasOrig) outOrig.push(oTh);
       if (hasParts) outParts.push(fp);
       if (allowedMask) outMask.push(allowed);
@@ -1203,6 +1228,8 @@ function sliceMeshAtAxisPlanes(
 
   mesh.positions = new Float32Array(outPos);
   mesh.faceToolheads = new Uint8Array(outTh);
+  if (hasSlots) mesh.triangleSlot = new Uint8Array(outSlots);
+  if (hasManual) mesh.triangleManual = new Uint8Array(outManual);
   if (hasOrig) mesh.originalToolheads = new Uint8Array(outOrig);
   if (hasParts) mesh.faceParts = new Uint32Array(outParts);
 
@@ -1256,6 +1283,7 @@ export function applyAxisRangePaint(
   for (let i = 0; i < sorted.length; i++) {
     if (sorted[i].band.max > globalMax) globalMax = sorted[i].band.max;
   }
+  const { slots, manual } = ensureModelSlotArrays(mesh);
   let changed = sliced;
 
   for (let t = 0; t < triCount; t++) {
@@ -1282,8 +1310,13 @@ export function applyAxisRangePaint(
         assigned = band.toolhead;
       }
     }
-    if (assigned !== null && mesh.faceToolheads[t] !== assigned) {
+    if (
+      assigned !== null &&
+      (mesh.faceToolheads[t] !== assigned || slots[t] !== assigned || manual[t] !== 1)
+    ) {
       mesh.faceToolheads[t] = assigned;
+      slots[t] = assigned;
+      manual[t] = 1;
       changed = true;
     }
   }

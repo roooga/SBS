@@ -20,7 +20,8 @@ export type ActiveTool =
   | 'height'
   | 'triangle'
   | 'texture'
-  | 'transform';
+  | 'transform'
+  | 'ai-assist';
 
 export type TextureProjectionMode = 'triplanar-smooth' | 'wrap360' | 'planar';
 
@@ -122,12 +123,40 @@ export interface PlateModelInfo {
   dominantToolhead: ToolheadId;
 }
 
+export interface SlotStrokeDelta {
+  triIndices: Uint32Array;
+  prevSlots: Int8Array | Uint8Array;
+  nextSlots: Int8Array | Uint8Array;
+  prevManual: Uint8Array;
+  nextManual: Uint8Array;
+  prevFrozenRgb?: Uint8Array;
+  nextFrozenRgb?: Uint8Array;
+  prevFrozenHas?: Uint8Array;
+  nextFrozenHas?: Uint8Array;
+}
+
+export interface ViewportPerfMetrics {
+  paintMs: number;
+  uploadMs: number;
+  renderMs: number;
+}
+
+export interface ViewportRuntimeError {
+  source: 'paint' | 'upload' | 'render' | 'slot-mismatch' | 'boundary' | 'remount-loop';
+  message: string;
+  stack?: string;
+}
+
 export interface EditableMeshData {
   name: string;
   /** Non-indexed triangle positions in print space (Z-up: X, Y depth, Z height) — 9 floats per tri */
   positions: Float32Array;
-  /** Per-triangle toolhead index (0..3) — 1 uint8 per tri */
+  /** Per-triangle toolhead index (0..3) — synced mirror of triangleSlot for compatibility */
   faceToolheads: Uint8Array;
+  /** Single source of truth per-triangle slot index (-1 unassigned, 0..3 slot) — owned by model */
+  triangleSlot?: Int8Array | Uint8Array;
+  /** Per-triangle flag (1 = edited by hand tool, 0 = auto/AI) — survives re-cluster until cleared */
+  triangleManual?: Uint8Array;
   /** Optional per-triangle imported/initial toolhead index (0..3) used to restore original colors when erasing */
   originalToolheads?: Uint8Array;
   /** Optional per-triangle imported part ID (1..N) to separate touching imported components */

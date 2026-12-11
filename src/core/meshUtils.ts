@@ -16,14 +16,72 @@ export function cloneMeshData(mesh: EditableMeshData): EditableMeshData {
     name: mesh.name,
     positions: new Float32Array(mesh.positions),
     faceToolheads: new Uint8Array(mesh.faceToolheads),
+    triangleSlot: mesh.triangleSlot
+      ? mesh.triangleSlot instanceof Int8Array
+        ? new Int8Array(mesh.triangleSlot)
+        : new Uint8Array(mesh.triangleSlot)
+      : undefined,
+    triangleManual: mesh.triangleManual ? new Uint8Array(mesh.triangleManual) : undefined,
     originalToolheads: mesh.originalToolheads ? new Uint8Array(mesh.originalToolheads) : undefined,
     faceParts: mesh.faceParts ? new Uint32Array(mesh.faceParts) : undefined,
     facePartNames: mesh.facePartNames ? { ...mesh.facePartNames } : undefined,
   };
 }
 
+/**
+ * Checks whether `triangleSlot` matches the mesh triangle count without throwing.
+ * Returns `{ valid: false, error }` on mismatch so callers can log once and fall back to Raw mode.
+ */
+export function validateTriangleSlotLength(
+  slots: Int8Array | Uint8Array | undefined | null,
+  triCount: number,
+  context: string = 'mesh'
+): { valid: boolean; error?: string } {
+  if (!slots) return { valid: true };
+  if (slots.length !== triCount) {
+    return {
+      valid: false,
+      error: `AI Assist Paint error (${context}): triangleSlot length (${slots.length}) does not match triangle count (${triCount}). Falling back to Raw mode.`,
+    };
+  }
+  return { valid: true };
+}
+
+/**
+ * Ensures `mesh.triangleSlot` and `mesh.triangleManual` exist at triangle count.
+ * Never throws; initializes missing arrays from `faceToolheads`.
+ */
+export function ensureModelSlotArrays(mesh: EditableMeshData): {
+  slots: Int8Array | Uint8Array;
+  manual: Uint8Array;
+} {
+  const triCount = getTriangleCount(mesh);
+  if (!mesh.triangleSlot || mesh.triangleSlot.length !== triCount) {
+    const nextSlots = new Uint8Array(triCount);
+    for (let t = 0; t < triCount; t++) {
+      nextSlots[t] = mesh.faceToolheads[t] ?? 0;
+    }
+    mesh.triangleSlot = nextSlots;
+  }
+  if (!mesh.triangleManual || mesh.triangleManual.length !== triCount) {
+    mesh.triangleManual = new Uint8Array(triCount);
+  }
+  return { slots: mesh.triangleSlot, manual: mesh.triangleManual };
+}
+
 export function getTriangleCount(mesh: EditableMeshData): number {
   return Math.floor(mesh.positions.length / 9);
+}
+
+/**
+ * Non-throwing slot length check wrapper kept for compatibility; logs once if invalid and returns boolean.
+ */
+export function checkTriangleSlotLength(mesh: EditableMeshData): boolean {
+  const res = validateTriangleSlotLength(mesh.triangleSlot, getTriangleCount(mesh), 'mesh');
+  if (!res.valid && res.error) {
+    console.error(res.error);
+  }
+  return res.valid;
 }
 
 /**
@@ -443,7 +501,11 @@ export function computeMeshStats(
   const sinThreshold = Math.sin((overhangDeg * Math.PI) / 180);
 
   for (let t = 0; t < triCount; t++) {
-    const th = mesh.faceToolheads[t] ?? 0;
+    const slotSrc =
+      mesh.triangleSlot && mesh.triangleSlot.length === triCount
+        ? mesh.triangleSlot
+        : mesh.faceToolheads;
+    const th = slotSrc[t] ?? 0;
     if (th >= 0 && th <= 3) toolheadTriangles[th]++;
 
     const nz = normals[t * 3 + 2];
@@ -1861,6 +1923,8 @@ export function buildViewportGeometry(
   const preview = new Float32Array(triCount * 3);
   const border = new Float32Array(triCount * 3);
   const modelDim = new Float32Array(triCount * 3);
+  const customTriColor = new Float32Array(triCount * 9).fill(1.0);
+  const clusterHighlight = new Float32Array(triCount * 3);
 
   let minZ = Infinity;
   for (let i = 2; i < positions.length; i += 3) {
@@ -1880,7 +1944,11 @@ export function buildViewportGeometry(
       overhangStrength = Math.min(1, (-nz - sinThreshold) / Math.max(0.05, 1 - sinThreshold));
     }
 
-    const th = mesh.faceToolheads[t] ?? 0;
+    const slotSrc =
+      mesh.triangleSlot && mesh.triangleSlot.length === triCount
+        ? mesh.triangleSlot
+        : mesh.faceToolheads;
+    const th = slotSrc[t] ?? 0;
 
     for (let k = 0; k < 3; k++) {
       const vo = t * 9 + k * 3;
@@ -1901,6 +1969,10 @@ export function buildViewportGeometry(
   geometry.setAttribute('aPreview', new THREE.BufferAttribute(preview, 1));
   geometry.setAttribute('aBorder', new THREE.BufferAttribute(border, 1));
   geometry.setAttribute('aModelDim', new THREE.BufferAttribute(modelDim, 1));
+  const colorAttr = new THREE.BufferAttribute(customTriColor, 3);
+  geometry.setAttribute('aCustomTriColor', colorAttr);
+  geometry.setAttribute('color', colorAttr);
+  geometry.setAttribute('aClusterHighlight', new THREE.BufferAttribute(clusterHighlight, 1));
   geometry.computeBoundingBox();
   geometry.computeBoundingSphere();
 

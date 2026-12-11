@@ -7,6 +7,8 @@ const vertexShader = /* glsl */ `
   attribute float aPreview;
   attribute float aBorder;
   attribute float aModelDim;
+  attribute vec3 aCustomTriColor;
+  attribute float aClusterHighlight;
 
   varying vec3 vWorldPos;
   varying vec3 vNormal;
@@ -15,6 +17,8 @@ const vertexShader = /* glsl */ `
   varying float vPreview;
   varying float vBorder;
   varying float vModelDim;
+  varying vec3 vCustomTriColor;
+  varying float vClusterHighlight;
 
   void main() {
     vec4 worldPosition = modelMatrix * vec4(position, 1.0);
@@ -25,6 +29,8 @@ const vertexShader = /* glsl */ `
     vPreview = aPreview;
     vBorder = aBorder;
     vModelDim = aModelDim;
+    vCustomTriColor = aCustomTriColor;
+    vClusterHighlight = aClusterHighlight;
     gl_Position = projectionMatrix * viewMatrix * worldPosition;
   }
 `;
@@ -38,6 +44,11 @@ const fragmentShader = /* glsl */ `
   uniform float uBrushActive;
   uniform vec3 uBrushColor;
   uniform float uTime;
+  uniform float uUseCustomTriColor;
+  uniform float uForceRaw;
+  uniform float uLivePreviewSlot;
+  uniform float uSpecularStrength;
+  uniform float uAoStrength;
 
   varying vec3 vWorldPos;
   varying vec3 vNormal;
@@ -46,6 +57,8 @@ const fragmentShader = /* glsl */ `
   varying float vPreview;
   varying float vBorder;
   varying float vModelDim;
+  varying vec3 vCustomTriColor;
+  varying float vClusterHighlight;
 
   void main() {
     if (vModelDim > 1.5) discard;
@@ -55,6 +68,24 @@ const fragmentShader = /* glsl */ `
     if (idx == 1) baseColor = uPalette[1];
     else if (idx == 2) baseColor = uPalette[2];
     else if (idx == 3) baseColor = uPalette[3];
+
+    if (uUseCustomTriColor > 0.5) {
+      baseColor = vCustomTriColor;
+    }
+
+    if (uLivePreviewSlot >= -0.5) {
+      int previewIdx = int(clamp(floor(uLivePreviewSlot + 0.5), 0.0, 3.0));
+      if (idx == previewIdx) {
+        if (previewIdx == 0) baseColor = uPalette[0];
+        else if (previewIdx == 1) baseColor = uPalette[1];
+        else if (previewIdx == 2) baseColor = uPalette[2];
+        else baseColor = uPalette[3];
+      }
+    }
+
+    if (uForceRaw > 0.5) {
+      baseColor = vec3(0.910, 0.918, 0.941);
+    }
 
     // Live hover preview: blend toward active toolhead color before lighting
     if (vPreview > 0.5) {
@@ -74,15 +105,16 @@ const fragmentShader = /* glsl */ `
     float diff2 = max(dot(N, L2), 0.0);
     float diff3 = max(dot(N, L3), 0.0);
 
-    // Subtle specular highlight for filament sheen
+    // Subtle specular highlight for filament sheen (disabled when uSpecularStrength = 0)
     vec3 H1 = normalize(L1 + V);
-    float spec = pow(max(dot(N, H1), 0.0), 36.0) * 0.16;
+    float spec = pow(max(dot(N, H1), 0.0), 36.0) * 0.16 * uSpecularStrength;
 
     // Hemisphere ambient (cool sky from +Z, warm bed bounce from -Z)
     float hemi = 0.5 + 0.5 * N.z;
     vec3 ambient = mix(vec3(0.18, 0.20, 0.24), vec3(0.36, 0.39, 0.44), hemi);
+    float aoTerm = mix(1.0, 1.0, uAoStrength);
 
-    vec3 lit = baseColor * (ambient + diff1 * 0.62 + diff2 * 0.22 + diff3 * 0.10) + vec3(spec);
+    vec3 lit = baseColor * aoTerm * (ambient + diff1 * 0.62 + diff2 * 0.22 + diff3 * 0.10) + vec3(spec);
 
     // Crisp rim/selection sheen on hovered paintable faces
     if (vPreview > 0.5) {
@@ -114,7 +146,7 @@ const fragmentShader = /* glsl */ `
     // Real-time projected brush ring
     if (uBrushActive > 0.5 && uBrushRadius > 0.0) {
       float d = distance(vWorldPos, uBrushPos);
-      float ringWidth = max(0.35, uBrushRadius * 0.08);
+      float ringWidth = min(max(0.05, uBrushRadius * 0.14), max(0.35, uBrushRadius * 0.08));
       if (d <= uBrushRadius) {
         float ring = smoothstep(uBrushRadius - ringWidth * 1.6, uBrushRadius - ringWidth * 0.4, d) *
                      (1.0 - smoothstep(uBrushRadius - ringWidth * 0.2, uBrushRadius + ringWidth * 0.4, d));
@@ -127,6 +159,12 @@ const fragmentShader = /* glsl */ `
       float lum = dot(lit, vec3(0.299, 0.587, 0.114));
       vec3 muted = mix(vec3(lum), lit, 0.25);
       lit = mix(muted, vec3(0.11, 0.14, 0.2), 0.52);
+    }
+
+    // Highlight selected AI Assist cluster triangles in bright high-contrast accent
+    if (vClusterHighlight > 0.5) {
+      float hlPulse = 0.72 + 0.14 * sin(uTime * 5.0);
+      lit = mix(lit, vec3(1.0, 0.92, 0.08), hlPulse);
     }
 
     gl_FragColor = vec4(lit, 1.0);
@@ -151,8 +189,42 @@ export function createMultiMaterialShader(toolheads: ToolheadSlot[]): THREE.Shad
       uBrushActive: { value: 0 },
       uBrushColor: { value: new THREE.Color(toolheads[0]?.color ?? '#06B6D4') },
       uTime: { value: 0 },
+      uUseCustomTriColor: { value: 0 },
+      uForceRaw: { value: 0 },
+      uLivePreviewSlot: { value: -1 },
+      uSpecularStrength: { value: 1 },
+      uAoStrength: { value: 1 },
     },
   });
+}
+
+function clamp01(v: number): number {
+  return Number.isFinite(v) ? (v < 0 ? 0 : v > 1 ? 1 : v) : 1;
+}
+
+export function safeSetHexToThreeColor(target: THREE.Color, rawHex: string | undefined): void {
+  const clean = typeof rawHex === 'string' ? rawHex.trim().replace(/^#/, '') : '';
+  let r = 255;
+  let g = 255;
+  let b = 255;
+  if (/^[0-9a-fA-F]{6,8}$/.test(clean)) {
+    r = parseInt(clean.slice(0, 2), 16);
+    g = parseInt(clean.slice(2, 4), 16);
+    b = parseInt(clean.slice(4, 6), 16);
+  } else if (/^[0-9a-fA-F]{3}$/.test(clean)) {
+    r = parseInt(clean[0] + clean[0], 16);
+    g = parseInt(clean[1] + clean[1], 16);
+    b = parseInt(clean[2] + clean[2], 16);
+  }
+  target.setRGB(
+    clamp01(r / 255),
+    clamp01(g / 255),
+    clamp01(b / 255),
+    THREE.SRGBColorSpace
+  );
+  target.r = clamp01(target.r);
+  target.g = clamp01(target.g);
+  target.b = clamp01(target.b);
 }
 
 export function updateShaderPalette(
@@ -161,6 +233,26 @@ export function updateShaderPalette(
 ): void {
   const arr = mat.uniforms.uPalette.value as THREE.Color[];
   for (let i = 0; i < 4; i++) {
-    arr[i].set(toolheads[i]?.color ?? '#ffffff');
+    safeSetHexToThreeColor(arr[i], toolheads[i]?.color ?? '#ffffff');
+  }
+}
+
+export function setShaderLivePreviewColor(
+  mat: THREE.ShaderMaterial,
+  slotIndex: number | null,
+  rawHex?: string
+): void {
+  if (slotIndex === null || slotIndex < 0 || slotIndex > 3 || !rawHex) {
+    if (mat.uniforms.uLivePreviewSlot) {
+      mat.uniforms.uLivePreviewSlot.value = -1;
+    }
+    return;
+  }
+  const arr = mat.uniforms.uPalette.value as THREE.Color[];
+  if (arr[slotIndex]) {
+    safeSetHexToThreeColor(arr[slotIndex], rawHex);
+  }
+  if (mat.uniforms.uLivePreviewSlot) {
+    mat.uniforms.uLivePreviewSlot.value = slotIndex;
   }
 }

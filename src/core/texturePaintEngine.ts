@@ -1,4 +1,9 @@
-import { analyzeTopology, computePerTriangleNormals, MeshTopology } from './meshUtils';
+import {
+  analyzeTopology,
+  computePerTriangleNormals,
+  ensureModelSlotArrays,
+  MeshTopology,
+} from './meshUtils';
 import {
   CustomTextureTile,
   EditableMeshData,
@@ -580,7 +585,7 @@ export function renderTexturePreviewDataUrl(
   return canvas.toDataURL('image/png');
 }
 
-function rgbBytesToHex(r: number, g: number, b: number): string {
+export function rgbBytesToHex(r: number, g: number, b: number): string {
   const clampByte = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
   return (
     '#' +
@@ -590,7 +595,7 @@ function rgbBytesToHex(r: number, g: number, b: number): string {
   ).toUpperCase();
 }
 
-function parseHexBytes(hex: string): [number, number, number] {
+export function parseHexBytes(hex: string): [number, number, number] {
   const clean = hex.trim().replace('#', '');
   if (clean.length < 6) return [241, 245, 249];
   const r = parseInt(clean.slice(0, 2), 16);
@@ -690,7 +695,7 @@ export function resolveEffectiveTextureToolheadMap(
   return resolved;
 }
 
-function rgbToLab(r: number, g: number, b: number): [number, number, number] {
+export function rgbToLab(r: number, g: number, b: number): [number, number, number] {
   const toLin = (c: number) => {
     const s = c / 255;
     return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
@@ -1361,6 +1366,10 @@ function refineLongEdgesCore(
 
     const outPositions: number[] = [];
     const outToolheads: number[] = [];
+    const hasSlots = !!(cur.triangleSlot && cur.triangleSlot.length === triCount);
+    const outSlots: number[] = [];
+    const hasManual = !!(cur.triangleManual && cur.triangleManual.length === triCount);
+    const outManual: number[] = [];
     const hasOrig = !!(cur.originalToolheads && cur.originalToolheads.length === triCount);
     const outOrig: number[] = [];
     const hasParts = !!(cur.faceParts && cur.faceParts.length === triCount);
@@ -1372,12 +1381,16 @@ function refineLongEdgesCore(
       bx: number, by: number, bz: number,
       cx: number, cy: number, cz: number,
       th: number,
+      sl: number,
+      man: number,
       origTh: number,
       fp: number,
       mVal: number
     ) => {
       outPositions.push(ax, ay, az, bx, by, bz, cx, cy, cz);
       outToolheads.push(th);
+      if (hasSlots) outSlots.push(sl);
+      if (hasManual) outManual.push(man);
       if (hasOrig) outOrig.push(origTh);
       if (hasParts) outParts.push(fp);
       if (curMask) outMask.push(mVal);
@@ -1388,6 +1401,8 @@ function refineLongEdgesCore(
     for (let t = 0; t < triCount; t++) {
       const b = t * 3;
       const th = cur.faceToolheads[t] ?? 0;
+      const sl = hasSlots ? cur.triangleSlot![t] : th;
+      const man = hasManual ? cur.triangleManual![t] : 0;
       const origTh = hasOrig ? cur.originalToolheads![t] : 0;
       const fp = hasParts ? cur.faceParts![t] : 0;
       const mVal = curMask ? curMask[t] : 1;
@@ -1404,7 +1419,7 @@ function refineLongEdgesCore(
           uv[oa], uv[oa + 1], uv[oa + 2],
           uv[ob], uv[ob + 1], uv[ob + 2],
           uv[oc], uv[oc + 1], uv[oc + 2],
-          th, origTh, fp, mVal
+          th, sl, man, origTh, fp, mVal
         );
         continue;
       }
@@ -1415,16 +1430,16 @@ function refineLongEdgesCore(
         if (s01) { p0 = oa; p1 = ob; p2 = oc; mid = s01; }
         else if (s12) { p0 = ob; p1 = oc; p2 = oa; mid = s12; }
         else { p0 = oc; p1 = oa; p2 = ob; mid = s20!; }
-        pushTri(uv[p0], uv[p0 + 1], uv[p0 + 2], mid[0], mid[1], mid[2], uv[p2], uv[p2 + 1], uv[p2 + 2], th, origTh, fp, mVal);
-        pushTri(mid[0], mid[1], mid[2], uv[p1], uv[p1 + 1], uv[p1 + 2], uv[p2], uv[p2 + 1], uv[p2 + 2], th, origTh, fp, mVal);
+        pushTri(uv[p0], uv[p0 + 1], uv[p0 + 2], mid[0], mid[1], mid[2], uv[p2], uv[p2 + 1], uv[p2 + 2], th, sl, man, origTh, fp, mVal);
+        pushTri(mid[0], mid[1], mid[2], uv[p1], uv[p1 + 1], uv[p1 + 2], uv[p2], uv[p2 + 1], uv[p2 + 2], th, sl, man, origTh, fp, mVal);
         continue;
       }
 
       if (splitCount === 3) {
-        pushTri(uv[oa], uv[oa + 1], uv[oa + 2], s01![0], s01![1], s01![2], s20![0], s20![1], s20![2], th, origTh, fp, mVal);
-        pushTri(s01![0], s01![1], s01![2], uv[ob], uv[ob + 1], uv[ob + 2], s12![0], s12![1], s12![2], th, origTh, fp, mVal);
-        pushTri(s20![0], s20![1], s20![2], s12![0], s12![1], s12![2], uv[oc], uv[oc + 1], uv[oc + 2], th, origTh, fp, mVal);
-        pushTri(s01![0], s01![1], s01![2], s12![0], s12![1], s12![2], s20![0], s20![1], s20![2], th, origTh, fp, mVal);
+        pushTri(uv[oa], uv[oa + 1], uv[oa + 2], s01![0], s01![1], s01![2], s20![0], s20![1], s20![2], th, sl, man, origTh, fp, mVal);
+        pushTri(s01![0], s01![1], s01![2], uv[ob], uv[ob + 1], uv[ob + 2], s12![0], s12![1], s12![2], th, sl, man, origTh, fp, mVal);
+        pushTri(s20![0], s20![1], s20![2], s12![0], s12![1], s12![2], uv[oc], uv[oc + 1], uv[oc + 2], th, sl, man, origTh, fp, mVal);
+        pushTri(s01![0], s01![1], s01![2], s12![0], s12![1], s12![2], s20![0], s20![1], s20![2], th, sl, man, origTh, fp, mVal);
         continue;
       }
 
@@ -1433,15 +1448,17 @@ function refineLongEdgesCore(
       if (s01 && s20) { oS = oa; o1 = ob; o2 = oc; m1 = s01; m2 = s20; }
       else if (s01 && s12) { oS = ob; o1 = oc; o2 = oa; m1 = s12; m2 = s01; }
       else { oS = oc; o1 = oa; o2 = ob; m1 = s20!; m2 = s12!; }
-      pushTri(uv[oS], uv[oS + 1], uv[oS + 2], m1[0], m1[1], m1[2], m2[0], m2[1], m2[2], th, origTh, fp, mVal);
-      pushTri(m1[0], m1[1], m1[2], uv[o1], uv[o1 + 1], uv[o1 + 2], uv[o2], uv[o2 + 1], uv[o2 + 2], th, origTh, fp, mVal);
-      pushTri(m1[0], m1[1], m1[2], uv[o2], uv[o2 + 1], uv[o2 + 2], m2[0], m2[1], m2[2], th, origTh, fp, mVal);
+      pushTri(uv[oS], uv[oS + 1], uv[oS + 2], m1[0], m1[1], m1[2], m2[0], m2[1], m2[2], th, sl, man, origTh, fp, mVal);
+      pushTri(m1[0], m1[1], m1[2], uv[o1], uv[o1 + 1], uv[o1 + 2], uv[o2], uv[o2 + 1], uv[o2 + 2], th, sl, man, origTh, fp, mVal);
+      pushTri(m1[0], m1[1], m1[2], uv[o2], uv[o2 + 1], uv[o2 + 2], m2[0], m2[1], m2[2], th, sl, man, origTh, fp, mVal);
     }
 
     cur = {
       name: cur.name,
       positions: new Float32Array(outPositions),
       faceToolheads: new Uint8Array(outToolheads),
+      triangleSlot: hasSlots ? new Uint8Array(outSlots) : undefined,
+      triangleManual: hasManual ? new Uint8Array(outManual) : undefined,
       originalToolheads: hasOrig ? new Uint8Array(outOrig) : undefined,
       faceParts: hasParts ? new Uint32Array(outParts) : undefined,
       facePartNames: cur.facePartNames ? { ...cur.facePartNames } : undefined,
@@ -1862,6 +1879,8 @@ export function applyPrintableTexturePaint(
           name: mesh.name,
           positions: new Float32Array(mesh.positions),
           faceToolheads: new Uint8Array(mesh.faceToolheads),
+          triangleSlot: mesh.triangleSlot ? new Uint8Array(mesh.triangleSlot) : undefined,
+          triangleManual: mesh.triangleManual ? new Uint8Array(mesh.triangleManual) : undefined,
           originalToolheads: mesh.originalToolheads
             ? new Uint8Array(mesh.originalToolheads)
             : undefined,
@@ -1876,6 +1895,8 @@ export function applyPrintableTexturePaint(
   const smoothNormals = computeMacroSmoothedNormals(working.positions, topo, rawNormals, 6);
 
   const prevToolheads = new Uint8Array(working.faceToolheads);
+  const { slots: workSlots, manual: workManual } = ensureModelSlotArrays(working);
+  const prevManual = new Uint8Array(workManual);
   applyTexturePaint(working, smoothNormals, {
     ...options,
     solidBedBase: false,
@@ -1917,12 +1938,19 @@ export function applyPrintableTexturePaint(
   }
 
   let changed = refinedTriangles > 0;
-  if (!changed) {
-    for (let i = 0; i < working.faceToolheads.length; i++) {
-      if (working.faceToolheads[i] !== prevToolheads[i]) {
+  for (let i = 0; i < working.faceToolheads.length; i++) {
+    const touched = !workingMask || workingMask[i] !== 0;
+    const faceDiff = working.faceToolheads[i] !== prevToolheads[i];
+    if (touched) {
+      workSlots[i] = working.faceToolheads[i];
+      workManual[i] = 1;
+      if (faceDiff || prevManual[i] === 0) {
         changed = true;
-        break;
       }
+    } else if (faceDiff) {
+      workSlots[i] = working.faceToolheads[i];
+      workManual[i] = 1;
+      changed = true;
     }
   }
 
@@ -1935,11 +1963,15 @@ export function applyPrintableTexturePaint(
 export function subdivideMeshMidpoint(mesh: EditableMeshData): EditableMeshData {
   const pos = mesh.positions;
   const triCount = Math.floor(pos.length / 9);
+  const hasSlots = !!(mesh.triangleSlot && mesh.triangleSlot.length === triCount);
+  const hasManual = !!(mesh.triangleManual && mesh.triangleManual.length === triCount);
   const hasOrig = !!(mesh.originalToolheads && mesh.originalToolheads.length === triCount);
   const hasParts = !!(mesh.faceParts && mesh.faceParts.length === triCount);
 
   const outPos = new Float32Array(triCount * 4 * 9);
   const outTh = new Uint8Array(triCount * 4);
+  const outSlots = hasSlots ? new Uint8Array(triCount * 4) : undefined;
+  const outManual = hasManual ? new Uint8Array(triCount * 4) : undefined;
   const outOrig = hasOrig ? new Uint8Array(triCount * 4) : undefined;
   const outParts = hasParts ? new Uint32Array(triCount * 4) : undefined;
 
@@ -1954,6 +1986,8 @@ export function subdivideMeshMidpoint(mesh: EditableMeshData): EditableMeshData 
     const cax = (cx + ax) * 0.5, cay = (cy + ay) * 0.5, caz = (cz + az) * 0.5;
 
     const th = mesh.faceToolheads[t] ?? 0;
+    const sl = hasSlots ? mesh.triangleSlot![t] : th;
+    const man = hasManual ? mesh.triangleManual![t] : 0;
     const oTh = hasOrig ? mesh.originalToolheads![t] : 0;
     const fp = hasParts ? mesh.faceParts![t] : 0;
 
@@ -1970,6 +2004,8 @@ export function subdivideMeshMidpoint(mesh: EditableMeshData): EditableMeshData 
       outPos[o + 3] = x1; outPos[o + 4] = y1; outPos[o + 5] = z1;
       outPos[o + 6] = x2; outPos[o + 7] = y2; outPos[o + 8] = z2;
       outTh[dst] = th;
+      if (outSlots) outSlots[dst] = sl;
+      if (outManual) outManual[dst] = man;
       if (outOrig) outOrig[dst] = oTh;
       if (outParts) outParts[dst] = fp;
     };
@@ -1984,6 +2020,8 @@ export function subdivideMeshMidpoint(mesh: EditableMeshData): EditableMeshData 
     name: mesh.name,
     positions: outPos,
     faceToolheads: outTh,
+    triangleSlot: outSlots,
+    triangleManual: outManual,
     originalToolheads: outOrig,
     faceParts: outParts,
     facePartNames: mesh.facePartNames ? { ...mesh.facePartNames } : undefined,

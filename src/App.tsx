@@ -1,9 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Box,
   Brush,
+  Camera,
   CheckCircle2,
   Compass,
+  Copy,
   Crosshair,
   Download,
   Eye,
@@ -15,13 +17,18 @@ import {
   Move3d,
   PaintBucket,
   Pencil,
+  Pin,
+  PinOff,
+  Plus,
   Redo2,
   Shuffle,
   Sparkles,
   Trash2,
   Undo2,
   Upload,
+  Wand2,
   Wrench,
+  X,
   AlertTriangle,
 } from 'lucide-react';
 import { ColorPickerPopover } from './components/ColorPickerPopover';
@@ -44,6 +51,7 @@ import {
   rotateMeshAxis,
   scaleMeshAxes,
   scaleMeshUniform,
+  validateTriangleSlotLength,
 } from './core/meshUtils';
 import { parseOBJ } from './core/objIO';
 import { applyAxisRangePaint, generateDefaultRangeBands } from './core/paintEngine';
@@ -51,6 +59,7 @@ import {
   applyPrintableTexturePaint,
   buildCustomTextureTileFromImage,
   getPatternUsedTones,
+  parseHexBytes,
   quantizeRgbaToSelectedColors,
   rematchPaletteColors,
   renderCustomTexturePreviewDataUrl,
@@ -59,6 +68,62 @@ import {
   subdivideMeshMidpoint,
   TEXTURE_LIBRARY,
 } from './core/texturePaintEngine';
+import {
+  AI_ASSIST_DEFAULT_VIEWS,
+  AI_ASSIST_PROMPT_STYLES,
+  AI_ASSIST_RESOLUTION,
+  AI_ASSIST_VIEWS,
+  AiAssistCapturedView,
+  AiAssistPaletteColor,
+  AiAssistPromptStyle,
+  AiAssistViewName,
+  buildAiAssistPrompt,
+  computeAiAssistCoverage,
+  getAiAssistPreviewFileName,
+  normalizePaletteHex,
+  sanitizeAiAssistModelName,
+} from './core/aiAssistEngine';
+import {
+  AiAssistImportedView,
+  AiAssistPreviewMode,
+  AiAssistTriangleProjectionData,
+  alignImportedImageToSilhouette,
+  assertSlotsInPalette,
+  backProjectAndFillMeshColors,
+  BackProjectViewInput,
+  buildSnappedPalette,
+  computeRegistrationIoU,
+  decodeImageFileToRgba,
+  fillSlotsMultiSourceBFS,
+  freezeProjectionTriangleColors,
+  logViewSlotSamples,
+  matchViewFromFilename,
+  meshPositionsMatch,
+  rgbaToPngObjectUrl,
+  validateAndResampleImage,
+} from './core/aiAssistImportEngine';
+import {
+  assignClustersToToolheads,
+  assignClusterToToolheadSlot,
+  buildAssignmentResultFromMapping,
+  buildTriToolheadsFromMapping,
+  carryPinsAcrossRecluster,
+  ClusterToolheadRow,
+  ColorReductionProgress,
+  ColorReductionResult,
+  DEFAULT_CLUSTER_THRESHOLD,
+  reconcileToolheadsWithReduction,
+  ToolheadAssignmentResult,
+} from './core/aiAssistColorReduce';
+import type { ReduceWorkerResponse } from './workers/aiAssistReduce.worker';
+import {
+  AiAssistSessionSummary,
+  computeMeshFileHash,
+  deleteAiAssistSession,
+  listAiAssistSessions,
+  loadAiAssistSession,
+  saveAiAssistSession,
+} from './core/aiAssistSessionDb';
 import { createGeometricBadgeSample } from './core/sampleModels';
 import { parseSTL } from './core/stlIO';
 import { parse3MF, Parsed3MFPlate } from './core/threemfIO';
@@ -71,37 +136,375 @@ import {
   RangeAxis,
   RangeBand,
   RangeDimensionOverlay,
+  SlotStrokeDelta,
   SmartFillMode,
   TextureProjectionMode,
   ToolheadId,
   ToolheadSlot,
+  ViewportPerfMetrics,
+  ViewportRuntimeError,
 } from './types/studio';
 
-interface HistoryEntry {
-  mesh: EditableMeshData;
-  label: string;
+const MAX_STROKE_HISTORY = 30;
+const REMOUNT_WINDOW_MS = 10_000;
+const MOUNT_GUARD_KEY = '__SBS_MOUNT_GUARD__';
+
+type HistoryEntry =
+  | {
+      kind: 'slot-stroke';
+      label: string;
+      triCount: number;
+      delta: SlotStrokeDelta;
+    }
+  | {
+      kind: 'mesh';
+      label: string;
+      mesh: EditableMeshData;
+      slots: Int8Array | Uint8Array;
+      manual: Uint8Array;
+      manualEntries: Array<[number, number]>;
+    };
+
+interface MountGuardState {
+  timestamps: number[];
+  loopBroken: boolean;
+  lastError: ViewportRuntimeError | null;
 }
 
-const MAX_HISTORY = 35;
+function getMountGuardState(): MountGuardState {
+  const win = window as unknown as Record<string, MountGuardState | undefined>;
+  if (!win[MOUNT_GUARD_KEY]) {
+    let saved: MountGuardState | null = null;
+    try {
+      const raw = sessionStorage.getItem(MOUNT_GUARD_KEY);
+      if (raw) saved = JSON.parse(raw) as MountGuardState;
+    } catch {
+      // ignore storage failures
+    }
+    win[MOUNT_GUARD_KEY] = saved ?? { timestamps: [], loopBroken: false, lastError: null };
+  }
+  return win[MOUNT_GUARD_KEY]!;
+}
+
+function persistMountGuardState(state: MountGuardState): void {
+  try {
+    sessionStorage.setItem(MOUNT_GUARD_KEY, JSON.stringify(state));
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function stripSlotArraysFromMesh(m: EditableMeshData): EditableMeshData {
+  if (m.triangleSlot === undefined && m.triangleManual === undefined) return m;
+  const copy = { ...m };
+  delete copy.triangleSlot;
+  delete copy.triangleManual;
+  return copy;
+}
+
+interface HexSyncInputProps {
+  value: string;
+  className?: string;
+  ariaLabel?: string;
+  onCommitHex: (hex: string) => void;
+}
+
+const HexSyncInput: React.FC<HexSyncInputProps> = ({
+  value,
+  className,
+  ariaLabel,
+  onCommitHex,
+}) => {
+  const [draft, setDraft] = useState(value);
+  useEffect(() => {
+    setDraft(value);
+  }, [value]);
+
+  return (
+    <input
+      type="text"
+      className={className}
+      value={draft}
+      aria-label={ariaLabel}
+      onClick={(e) => e.stopPropagation()}
+      onChange={(e) => {
+        const next = e.target.value;
+        setDraft(next);
+        if (/^#?[0-9a-fA-F]{6}$/.test(next.trim())) {
+          onCommitHex(normalizePaletteHex(next));
+        }
+      }}
+      onBlur={() => {
+        const clean = draft.trim();
+        if (/^#?[0-9a-fA-F]{3,6}$/.test(clean)) {
+          const norm = normalizePaletteHex(clean);
+          setDraft(norm);
+          onCommitHex(norm);
+        } else {
+          setDraft(value);
+        }
+      }}
+    />
+  );
+};
+
+interface ViewportErrorBoundaryProps {
+  loopBroken: boolean;
+  onError: (err: ViewportRuntimeError) => void;
+  runtimeError: ViewportRuntimeError | null;
+  children: React.ReactNode;
+}
+
+interface ViewportErrorBoundaryState {
+  hasError: boolean;
+  errorMessage: string | null;
+}
+
+class ViewportErrorBoundary extends React.Component<
+  ViewportErrorBoundaryProps,
+  ViewportErrorBoundaryState
+> {
+  constructor(props: ViewportErrorBoundaryProps) {
+    super(props);
+    this.state = { hasError: false, errorMessage: null };
+  }
+
+  static getDerivedStateFromError(error: Error): ViewportErrorBoundaryState {
+    return {
+      hasError: true,
+      errorMessage: error?.message || 'Viewport render error',
+    };
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo): void {
+    console.error('[ViewportErrorBoundary]', error);
+    const guard = getMountGuardState();
+    const errObj: ViewportRuntimeError = {
+      source: 'boundary',
+      message: error?.message || 'Viewport render error',
+      stack: error?.stack || info.componentStack || undefined,
+    };
+    guard.lastError = errObj;
+    persistMountGuardState(guard);
+    this.props.onError(errObj);
+  }
+
+  render(): React.ReactNode {
+    if (this.state.hasError || this.props.loopBroken) {
+      const msg =
+        this.state.errorMessage ||
+        this.props.runtimeError?.message ||
+        'Viewport stopped after repeated errors.';
+      return (
+        <div
+          role="alert"
+          style={{
+            position: 'absolute',
+            inset: 0,
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '24px',
+            background: '#14171f',
+            color: '#f87171',
+            textAlign: 'center',
+            gap: '8px',
+            zIndex: 20,
+          }}
+        >
+          <strong style={{ fontSize: '15px' }}>
+            {this.props.loopBroken ? 'Auto-Recovery Stopped (Remount Loop)' : '3D Viewport Error'}
+          </strong>
+          <span style={{ fontSize: '13px', maxWidth: '520px', color: '#fecaca' }}>
+            {msg}
+          </span>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Sample & Mesh State (Preload 4-Color Articulated Geometric Badge)
-  const withOriginalColors = useCallback((m: EditableMeshData): EditableMeshData => {
-    if (m.originalToolheads && m.originalToolheads.length === m.faceToolheads.length) {
-      return m;
+  // Explicit remount loop breaker (> 2 mounts within 10s stops auto-recovery & displays last error)
+  const [remountLoopBroken, setRemountLoopBroken] = useState<boolean>(() => {
+    return getMountGuardState().loopBroken;
+  });
+  const [runtimeError, setRuntimeError] = useState<ViewportRuntimeError | null>(() => {
+    const g = getMountGuardState();
+    return g.loopBroken ? g.lastError : null;
+  });
+  const [forceRawFallback, setForceRawFallback] = useState<boolean>(false);
+  const [perfMetrics, setPerfMetrics] = useState<ViewportPerfMetrics>({
+    paintMs: 0,
+    uploadMs: 0,
+    renderMs: 0,
+  });
+
+  useEffect(() => {
+    const guard = getMountGuardState();
+    const now = Date.now();
+    guard.timestamps = guard.timestamps.filter((t) => now - t <= REMOUNT_WINDOW_MS);
+    guard.timestamps.push(now);
+    if (guard.timestamps.length > 2) {
+      guard.loopBroken = true;
+      if (!guard.lastError) {
+        guard.lastError = {
+          source: 'remount-loop',
+          message: `Stopped auto-recovery: app mounted ${guard.timestamps.length} times within 10 seconds.`,
+          stack: new Error('Remount loop detected').stack,
+        };
+      }
+      setRemountLoopBroken(true);
+      setRuntimeError(guard.lastError);
+    } else {
+      // Clear non-loop historical error on fresh mount so old HMR errors do not linger across reloads
+      guard.lastError = null;
     }
+    persistMountGuardState(guard);
+  }, []);
+
+  const reportViewportError = useCallback((err: ViewportRuntimeError) => {
+    const guard = getMountGuardState();
+    guard.lastError = err;
+    persistMountGuardState(guard);
+    setRuntimeError(err);
+    if (err.source === 'slot-mismatch') {
+      setForceRawFallback(true);
+    }
+  }, []);
+
+  const clearRuntimeError = useCallback(() => {
+    const guard = getMountGuardState();
+    guard.lastError = null;
+    persistMountGuardState(guard);
+    setRuntimeError(null);
+  }, []);
+
+  // Model-owned per-triangle slot & manual mark arrays live on mutable refs OUTSIDE React state
+  const initialSampleRef = useRef<EditableMeshData | null>(null);
+  if (!initialSampleRef.current) {
+    const s = createGeometricBadgeSample();
+    initialSampleRef.current = {
+      ...s,
+      originalToolheads: new Uint8Array(s.faceToolheads),
+    };
+  }
+  const triangleSlotRef = useRef<Int8Array>(
+    new Int8Array(initialSampleRef.current.faceToolheads)
+  );
+  const triangleManualRef = useRef<Uint8Array>(
+    new Uint8Array(initialSampleRef.current.faceToolheads.length)
+  );
+  const manualMarksRef = useRef<Map<number, number>>(new Map());
+  const modelGenerationRef = useRef<number>(0);
+  const nextClusterIdCounterRef = useRef<number>(0);
+  const skipNextAutoSessionRef = useRef<boolean>(false);
+  const resetViewportResourcesRef = useRef<{
+    disposeGeometryAndMaterials: () => void;
+    recreateAndClearIdTarget: () => void;
+  } | null>(null);
+  const enqueueDirtyTrisRef = useRef<
+    ((tris?: Uint32Array | number[] | null) => void) | null
+  >(null);
+  const pushColoursToMeshRef = useRef<
+    | ((
+        dirtyTris?: ArrayLike<number> | null,
+        overrides?: {
+          toolheads?: ToolheadSlot[];
+          projectionFrozen?: boolean;
+          frozenColorRevision?: number;
+        }
+      ) => void)
+    | null
+  >(null);
+  const pushColoursToMesh = useCallback(
+    (
+      dirtyTris?: ArrayLike<number> | null,
+      overrides?: {
+        toolheads?: ToolheadSlot[];
+        projectionFrozen?: boolean;
+        frozenColorRevision?: number;
+      }
+    ) => {
+      pushColoursToMeshRef.current?.(dirtyTris ?? null, overrides);
+    },
+    []
+  );
+  const validatePipelineMeshRef = useRef<
+    ((context: string) => { valid: boolean; reason?: string }) | null
+  >(null);
+  const validatePipelineMesh = useCallback((context: string) => {
+    return validatePipelineMeshRef.current?.(context) ?? { valid: true };
+  }, []);
+  const pendingSlotSyncRef = useRef<{
+    slots: Int8Array;
+    manual: Uint8Array;
+    manualEntries?: Array<[number, number]>;
+  } | null>(null);
+  const [slotRevision, setSlotRevision] = useState(0);
+
+  // Sample & Geometry State (never stores triangleSlot or triangleManual in React state)
+  const withOriginalColors = useCallback((m: EditableMeshData): EditableMeshData => {
+    const triCount = m.faceToolheads.length;
+    const hasOrig = Boolean(m.originalToolheads && m.originalToolheads.length === triCount);
+    const cleaned = stripSlotArraysFromMesh(m);
+    if (hasOrig) return cleaned;
     return {
-      ...m,
+      ...cleaned,
       originalToolheads: new Uint8Array(m.faceToolheads),
     };
   }, []);
 
-  const [meshData, setMeshData] = useState<EditableMeshData>(() => {
-    const m = createGeometricBadgeSample();
-    return { ...m, originalToolheads: new Uint8Array(m.faceToolheads) };
-  });
+  const [meshData, setMeshData] = useState<EditableMeshData>(() =>
+    stripSlotArraysFromMesh(initialSampleRef.current!)
+  );
+  const meshDataRef = useRef(meshData);
+  meshDataRef.current = meshData;
+
+  const validateSlotsOnce = useCallback(
+    (
+      slots: Int8Array | Uint8Array | undefined | null,
+      triCount: number,
+      context: string
+    ): boolean => {
+      const check = validateTriangleSlotLength(slots, triCount, context);
+      if (!check.valid && check.error) {
+        console.error(check.error);
+        reportViewportError({
+          source: 'slot-mismatch',
+          message: check.error,
+          stack: new Error(check.error).stack,
+        });
+        setForceRawFallback(true);
+        return false;
+      }
+      setForceRawFallback(false);
+      return true;
+    },
+    [reportViewportError]
+  );
+
+  // Atomically commit new geometry slot arrays in lockstep with React rendering meshData
+  useLayoutEffect(() => {
+    const pending = pendingSlotSyncRef.current;
+    if (!pending) return;
+    pendingSlotSyncRef.current = null;
+    const triCount = Math.floor(meshData.positions.length / 9);
+    triangleSlotRef.current = pending.slots;
+    triangleManualRef.current = pending.manual;
+    if (pending.manualEntries !== undefined) {
+      manualMarksRef.current = new Map(pending.manualEntries);
+    }
+    const ok = validateSlotsOnce(pending.slots, triCount, 'mesh-load');
+    if (ok && !remountLoopBroken) {
+      setRuntimeError((prev) => (prev?.source === 'slot-mismatch' ? null : prev));
+    }
+    enqueueDirtyTrisRef.current?.();
+  }, [meshData, validateSlotsOnce, remountLoopBroken]);
   const [toolheads, setToolheads] = useState<ToolheadSlot[]>(() =>
     DEFAULT_TOOLHEADS.map((t) => ({ ...t }))
   );
@@ -153,6 +556,111 @@ export function App() {
   const textureFileInputRef = useRef<HTMLInputElement | null>(null);
   const [booleanBusy, setBooleanBusy] = useState(false);
 
+  // AI Assist Paint State
+  const [aiSelectedViews, setAiSelectedViews] = useState<AiAssistViewName[]>(
+    () => [...AI_ASSIST_DEFAULT_VIEWS]
+  );
+  const [aiPalette, setAiPalette] = useState<AiAssistPaletteColor[]>([]);
+  const [aiPromptStyle, setAiPromptStyle] = useState<AiAssistPromptStyle>('Realistic');
+  const [aiCapturedViews, setAiCapturedViews] = useState<
+    Partial<Record<AiAssistViewName, AiAssistCapturedView>>
+  >({});
+  const [aiCaptureBusy, setAiCaptureBusy] = useState<boolean>(false);
+  const aiAssistCaptureRef = useRef<
+    | ((
+        views: AiAssistViewName[],
+        modelName: string
+      ) => Promise<Partial<Record<AiAssistViewName, AiAssistCapturedView>>>)
+    | null
+  >(null);
+  const aiAssistPreviewRef = useRef<
+    | ((
+        projectionData: AiAssistTriangleProjectionData,
+        mode: AiAssistPreviewMode,
+        showUnassigned: boolean,
+        triToolheads?: Int8Array | Uint8Array | null,
+        toolheadColors?: readonly [string, string, string, string] | null,
+        frozenColors?: Uint8Array | null,
+        frozenHasColor?: Uint8Array | null
+      ) => Promise<Partial<Record<AiAssistViewName, string>>>)
+    | null
+  >(null);
+  const livePalettePreviewRef = useRef<
+    ((slotIndex: number | null, hex?: string) => void) | null
+  >(null);
+  const aiPreviewInFlightRef = useRef<boolean>(false);
+  const aiPreviewDirtyWhileBusyRef = useRef<boolean>(false);
+  const [aiPreviewRerunSeq, setAiPreviewRerunSeq] = useState<number>(0);
+  const aiPromptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const aiImportFileInputRef = useRef<HTMLInputElement | null>(null);
+  const aiCapturedViewsRef = useRef<
+    Partial<Record<AiAssistViewName, AiAssistCapturedView>>
+  >({});
+  aiCapturedViewsRef.current = aiCapturedViews;
+
+  // AI Assist Import Stage & Persisted Session State
+  type RawImportedFileRecord = {
+    id: string;
+    fileName: string;
+    originalUrl: string;
+    srcWidth: number;
+    srcHeight: number;
+    srcRgba: Uint8ClampedArray;
+    assignedView: AiAssistViewName | null;
+    acceptedAnyway: boolean;
+    previewMode: 'original' | 'imported' | 'difference';
+  };
+  const [aiRawImports, setAiRawImports] = useState<RawImportedFileRecord[]>([]);
+  const [aiImportedRows, setAiImportedRows] = useState<AiAssistImportedView[]>([]);
+  const [aiSavedSessions, setAiSavedSessions] = useState<AiAssistSessionSummary[]>([]);
+  const [aiActiveSessionId, setAiActiveSessionId] = useState<string | null>(null);
+  const [aiSessionError, setAiSessionError] = useState<string | null>(null);
+  const [aiProjectionData, setAiProjectionData] =
+    useState<AiAssistTriangleProjectionData | null>(null);
+  const [aiReduction, setAiReduction] = useState<ColorReductionResult | null>(null);
+  const [aiClusterThreshold, setAiClusterThreshold] = useState<number>(DEFAULT_CLUSTER_THRESHOLD);
+  const aiClusterThresholdRef = useRef<number>(aiClusterThreshold);
+  aiClusterThresholdRef.current = aiClusterThreshold;
+  const aiLastViewInputsRef = useRef<BackProjectViewInput[]>([]);
+  const [aiReduceProgress, setAiReduceProgress] = useState<ColorReductionProgress | null>(null);
+  const [aiClusterToToolhead, setAiClusterToToolhead] = useState<ToolheadId[]>([]);
+  const [aiPinnedClusters, setAiPinnedClusters] = useState<Record<number, ToolheadId>>({});
+  const [aiHighlightedCluster, setAiHighlightedCluster] = useState<number | null>(null);
+  const aiReductionSeededRef = useRef<boolean>(false);
+  const aiLastAssignmentRowsRef = useRef<ClusterToolheadRow[]>([]);
+  const aiClusterToToolheadRef = useRef<ToolheadId[]>([]);
+  aiClusterToToolheadRef.current = aiClusterToToolhead;
+  const aiAssignmentRef = useRef<ToolheadAssignmentResult | null>(null);
+  const [projectionFrozen, setProjectionFrozen] = useState<boolean>(false);
+  const projectionFrozenRef = useRef<boolean>(false);
+  projectionFrozenRef.current = projectionFrozen;
+  const frozenTriColorsRef = useRef<Uint8Array | null>(null);
+  const frozenTriHasColorRef = useRef<Uint8Array | null>(null);
+  const [frozenColorRevision, setFrozenColorRevision] = useState<number>(0);
+  const frozenColorRevisionRef = useRef<number>(0);
+  frozenColorRevisionRef.current = frozenColorRevision;
+  const aiCapturePositionsRef = useRef<Float32Array | null>(null);
+  const skipNextProjectionEffectRef = useRef<boolean>(false);
+  const prevAiMeshTriCountRef = useRef<number>(
+    Math.floor(initialSampleRef.current.positions.length / 9)
+  );
+  const aiReduceWorkerRef = useRef<Worker | null>(null);
+  const aiReduceJobIdRef = useRef<number>(0);
+  const toolheadsRef = useRef<ToolheadSlot[]>(toolheads);
+  toolheadsRef.current = toolheads;
+  const [aiPreviewMode, setAiPreviewMode] = useState<AiAssistPreviewMode>('toolheads');
+  const [aiShowUnassigned, setAiShowUnassigned] = useState<boolean>(false);
+  const [aiPreviewUrls, setAiPreviewUrls] = useState<
+    Partial<Record<AiAssistViewName, string>>
+  >({});
+  const [aiPreviewBusy, setAiPreviewBusy] = useState<boolean>(false);
+  const aiImportedRowsRef = useRef<AiAssistImportedView[]>([]);
+  aiImportedRowsRef.current = aiImportedRows;
+  const aiRawImportsRef = useRef<RawImportedFileRecord[]>([]);
+  aiRawImportsRef.current = aiRawImports;
+  const aiPreviewUrlsRef = useRef<Partial<Record<AiAssistViewName, string>>>({});
+  aiPreviewUrlsRef.current = aiPreviewUrls;
+
   // Viewport Visual Toggles
   const [showBuildPlate, setShowBuildPlate] = useState(true);
   const [showBuildVolume, setShowBuildVolume] = useState(true);
@@ -182,10 +690,19 @@ export function App() {
 
   // Status & Modals
   const [exportOpen, setExportOpen] = useState(false);
-  const [colorPickerState, setColorPickerState] = useState<{
-    slotId: ToolheadId;
-    rect: { top: number; left: number; bottom: number; right: number };
-  } | null>(null);
+  const [colorPickerState, setColorPickerState] = useState<
+    | {
+        kind: 'slot';
+        slotId: ToolheadId;
+        rect: { top: number; left: number; bottom: number; right: number };
+      }
+    | {
+        kind: 'palette';
+        paletteId: string;
+        rect: { top: number; left: number; bottom: number; right: number };
+      }
+    | null
+  >(null);
   const [hoverInfo, setHoverInfo] = useState<string | null>(null);
   const [cameraFitKey, setCameraFitKey] = useState(0);
   const [selectedModelIds, setSelectedModelIds] = useState<number[]>([]);
@@ -325,28 +842,395 @@ export function App() {
     setToast(msg);
   }, []);
 
+  const revokeCapturedViews = (
+    viewsMap: Partial<Record<AiAssistViewName, AiAssistCapturedView>>
+  ) => {
+    for (const v of Object.values(viewsMap)) {
+      if (!v) continue;
+      if (v.previewUrl) URL.revokeObjectURL(v.previewUrl);
+      const anyV = v as unknown as Record<string, unknown>;
+      if (anyV.bitmap && typeof (anyV.bitmap as ImageBitmap).close === 'function') {
+        (anyV.bitmap as ImageBitmap).close();
+      }
+    }
+  };
+
+  const revokeImportedRowsUrls = (rows: readonly AiAssistImportedView[]) => {
+    for (const r of rows) {
+      if (r.resampledUrl) URL.revokeObjectURL(r.resampledUrl);
+      if (r.differenceUrl) URL.revokeObjectURL(r.differenceUrl);
+    }
+  };
+
+  const revokePreviewUrls = (urls: Partial<Record<AiAssistViewName, string>>) => {
+    for (const u of Object.values(urls)) {
+      if (u) URL.revokeObjectURL(u);
+    }
+  };
+
+  const cancelAiReduceWorker = useCallback(() => {
+    aiReduceJobIdRef.current++;
+    if (aiReduceWorkerRef.current) {
+      aiReduceWorkerRef.current.terminate();
+      aiReduceWorkerRef.current = null;
+    }
+    setAiReduceProgress(null);
+  }, []);
+
+  const setSlot = useCallback(
+    (
+      triangleIndex: number,
+      slotIndex: number,
+      validPaletteSet?: ReadonlySet<number> | null,
+      allowUnassigned: boolean = false
+    ) => {
+      const slots = triangleSlotRef.current;
+      if (triangleIndex < 0 || triangleIndex >= slots.length) {
+        throw new Error(
+          `setSlot out of bounds: triangleIndex=${triangleIndex}, len=${slots.length}`
+        );
+      }
+      if (allowUnassigned && slotIndex === -1) {
+        slots[triangleIndex] = -1;
+        return;
+      }
+      const isValidToolhead =
+        Number.isInteger(slotIndex) && slotIndex >= 0 && slotIndex <= 3;
+      const inPalette = validPaletteSet ? validPaletteSet.has(slotIndex) : isValidToolhead;
+      if (!isValidToolhead || !inPalette) {
+        const expected = validPaletteSet ? Array.from(validPaletteSet).join(',') : '0,1,2,3';
+        throw new Error(
+          `setSlot invalid slotIndex=${slotIndex} for triangle ${triangleIndex} (valid palette: [${expected}])`
+        );
+      }
+      slots[triangleIndex] = slotIndex;
+    },
+    []
+  );
+
+  const markTriangles = useCallback(
+    (indices: ArrayLike<number>, slot: number) => {
+      const slots = triangleSlotRef.current;
+      const manual = triangleManualRef.current;
+      const manualMarks = manualMarksRef.current;
+      const triCount = slots.length;
+      const clamped = Math.max(0, Math.min(3, Math.trunc(slot)));
+      const freezeActive =
+        projectionFrozenRef.current &&
+        frozenTriColorsRef.current !== null &&
+        frozenTriHasColorRef.current !== null &&
+        frozenTriColorsRef.current.length === triCount * 3 &&
+        frozenTriHasColorRef.current.length === triCount;
+      const [fr, fg, fb] = freezeActive
+        ? parseHexBytes(toolheadsRef.current[clamped]?.color ?? '#FFFFFF')
+        : [0, 0, 0];
+      const frozenColors = frozenTriColorsRef.current;
+      const frozenHas = frozenTriHasColorRef.current;
+      for (let i = 0; i < indices.length; i++) {
+        const t = indices[i];
+        if (t < 0 || t >= triCount) continue;
+        manualMarks.set(t, clamped);
+        setSlot(t, clamped);
+        if (manual.length === triCount) {
+          manual[t] = 1;
+        }
+        if (freezeActive && frozenColors && frozenHas) {
+          const fo = t * 3;
+          frozenColors[fo] = fr;
+          frozenColors[fo + 1] = fg;
+          frozenColors[fo + 2] = fb;
+          frozenHas[t] = 1;
+        }
+      }
+      enqueueDirtyTrisRef.current?.(indices as Uint32Array | number[]);
+    },
+    [setSlot]
+  );
+
+  const unmarkTriangles = useCallback(
+    (indices: ArrayLike<number>, fallbackSlots?: Int8Array | Uint8Array | null) => {
+      const slots = triangleSlotRef.current;
+      const manual = triangleManualRef.current;
+      const manualMarks = manualMarksRef.current;
+      const triCount = slots.length;
+      const clusterSlots = aiAssignmentRef.current?.triToolheads ?? null;
+      const origSlots = meshDataRef.current.originalToolheads;
+      const faceSlots = meshDataRef.current.faceToolheads;
+      const freezeActive =
+        projectionFrozenRef.current &&
+        frozenTriColorsRef.current !== null &&
+        frozenTriHasColorRef.current !== null &&
+        frozenTriColorsRef.current.length === triCount * 3 &&
+        frozenTriHasColorRef.current.length === triCount;
+      const frozenColors = frozenTriColorsRef.current;
+      const frozenHas = frozenTriHasColorRef.current;
+      for (let i = 0; i < indices.length; i++) {
+        const t = indices[i];
+        if (t < 0 || t >= triCount) continue;
+        manualMarks.delete(t);
+        if (manual.length === triCount) {
+          manual[t] = 0;
+        }
+        const rawFb =
+          fallbackSlots && fallbackSlots.length === triCount
+            ? fallbackSlots[t]
+            : clusterSlots && clusterSlots.length === triCount
+              ? clusterSlots[t]
+              : origSlots && origSlots.length === triCount
+                ? origSlots[t]
+                : faceSlots.length === triCount
+                  ? faceSlots[t]
+                  : -1;
+        const fb = rawFb >= 0 && rawFb <= 3 ? rawFb : -1;
+        setSlot(t, fb, null, fb === -1);
+        if (freezeActive && frozenColors && frozenHas) {
+          if (fb >= 0 && fb <= 3) {
+            const [fr, fg, fbByte] = parseHexBytes(toolheadsRef.current[fb]?.color ?? '#FFFFFF');
+            const fo = t * 3;
+            frozenColors[fo] = fr;
+            frozenColors[fo + 1] = fg;
+            frozenColors[fo + 2] = fbByte;
+            frozenHas[t] = 1;
+          } else {
+            frozenHas[t] = 0;
+          }
+        }
+      }
+      enqueueDirtyTrisRef.current?.(indices as Uint32Array | number[]);
+    },
+    [setSlot]
+  );
+
+  const applyManualMarks = useCallback(() => {
+    const manualMarks = manualMarksRef.current;
+    if (manualMarks.size === 0) return;
+    const slots = triangleSlotRef.current;
+    const manual = triangleManualRef.current;
+    const triCount = slots.length;
+    const updated: number[] = [];
+    manualMarks.forEach((slotIdx, t) => {
+      if (t < 0 || t >= triCount) return;
+      const clamped = Math.max(0, Math.min(3, Math.trunc(slotIdx)));
+      setSlot(t, clamped);
+      if (manual.length === triCount) {
+        manual[t] = 1;
+      }
+      updated.push(t);
+    });
+    if (updated.length > 0) {
+      enqueueDirtyTrisRef.current?.(updated);
+      setSlotRevision((r) => r + 1);
+    }
+  }, [setSlot]);
+
+  const resetAll = useCallback(
+    (nextTriangleCount: number) => {
+      modelGenerationRef.current += 1;
+      skipNextAutoSessionRef.current = true;
+
+      // 1. Geometry: dispose old BufferGeometry, materials and GPU buffers, then drop reference
+      resetViewportResourcesRef.current?.disposeGeometryAndMaterials();
+
+      // 2. Triangle ID target: dispose and recreate the ID render target, then clear it
+      resetViewportResourcesRef.current?.recreateAndClearIdTarget();
+
+      // 3. Captures: empty captures and release canvas / ImageBitmap / ImageData / mask / object URLs
+      revokeCapturedViews(aiCapturedViewsRef.current);
+      aiCapturedViewsRef.current = {};
+      setAiCapturedViews({});
+
+      // 4. Gemini imports: empty imported images & release masks, scale factor, IoU & accepted pixel counts
+      for (const raw of aiRawImportsRef.current) {
+        if (raw.originalUrl) URL.revokeObjectURL(raw.originalUrl);
+      }
+      aiRawImportsRef.current = [];
+      setAiRawImports([]);
+      revokeImportedRowsUrls(aiImportedRowsRef.current);
+      aiImportedRowsRef.current = [];
+      setAiImportedRows([]);
+      revokePreviewUrls(aiPreviewUrlsRef.current);
+      aiPreviewUrlsRef.current = {};
+      setAiPreviewUrls({});
+
+      // 5. Clusters: empty cluster list, cluster-to-slot map, cached centroids & reset cluster counter
+      setAiProjectionData(null);
+      setAiReduction(null);
+      setAiClusterToToolhead([]);
+      aiClusterToToolheadRef.current = [];
+      setAiPinnedClusters({});
+      setAiHighlightedCluster(null);
+      aiLastAssignmentRowsRef.current = [];
+      aiReductionSeededRef.current = false;
+      nextClusterIdCounterRef.current = 0;
+      prevAiMeshTriCountRef.current = nextTriangleCount;
+      projectionFrozenRef.current = false;
+      setProjectionFrozen(false);
+      frozenTriColorsRef.current = null;
+      frozenTriHasColorRef.current = null;
+      aiCapturePositionsRef.current = null;
+      skipNextProjectionEffectRef.current = false;
+
+      // 6. Assignment: reallocate assignment buffer to new triangle count and set every triangle to -1
+      const freshSlots = new Int8Array(nextTriangleCount);
+      freshSlots.fill(-1);
+      const freshManual = new Uint8Array(nextTriangleCount);
+      triangleSlotRef.current = freshSlots;
+      triangleManualRef.current = freshManual;
+      pendingSlotSyncRef.current = {
+        slots: freshSlots,
+        manual: freshManual,
+        manualEntries: [],
+      };
+
+      // 7. Manual marks: clear Map
+      manualMarksRef.current.clear();
+
+      // 8. Undo and redo: clear both stacks
+      setUndoStack([]);
+      setRedoStack([]);
+
+      // 9. Toolhead slots: reset T0 to T3 to default colours and material types
+      setToolheads(DEFAULT_TOOLHEADS.map((t) => ({ ...t })));
+
+      // 10. Panel and stats: reset every displayed number and status
+      setAiActiveSessionId(null);
+      setAiSessionError(null);
+      setAiReduceProgress(null);
+      setAiPreviewBusy(false);
+      setAiCaptureBusy(false);
+      setRuntimeError(null);
+      setForceRawFallback(false);
+      setPerfMetrics({ paintMs: 0, uploadMs: 0, renderMs: 0 });
+      {
+        const guard = getMountGuardState();
+        guard.lastError = null;
+        guard.loopBroken = false;
+        persistMountGuardState(guard);
+      }
+
+      // 11. UI state: reset selected tool, selected slot, brush size, style dropdown & close popover
+      setActiveTool('brush');
+      setActiveToolhead(0);
+      setBrushRadius(8);
+      setBrushAngleFalloff(65);
+      setAiPromptStyle('Realistic');
+      setAiPalette([]);
+      setAiSelectedViews([...AI_ASSIST_DEFAULT_VIEWS]);
+      setAiPreviewMode('toolheads');
+      setAiShowUnassigned(false);
+      setAiClusterThreshold(DEFAULT_CLUSTER_THRESHOLD);
+      aiLastViewInputsRef.current = [];
+      setColorPickerState(null);
+
+      // 12. Workers: terminate/reset clustering worker
+      cancelAiReduceWorker();
+
+      // 13. Log exact cleared summary
+      console.log(`[reset] model state cleared, triangles: ${nextTriangleCount}`);
+    },
+    [cancelAiReduceWorker]
+  );
+
+  const commitSlotStroke = useCallback(
+    (delta: SlotStrokeDelta, label: string) => {
+      const triCount = Math.floor(meshDataRef.current.positions.length / 9);
+      setUndoStack((prev) => [
+        ...prev.slice(-(MAX_STROKE_HISTORY - 1)),
+        { kind: 'slot-stroke', label, triCount, delta },
+      ]);
+      setRedoStack([]);
+      setSlotRevision((r) => r + 1);
+      pushColoursToMesh(delta.triIndices);
+      showToast(label);
+    },
+    [pushColoursToMesh, showToast]
+  );
+
   const commitState = useCallback(
     (nextMesh: EditableMeshData, label: string) => {
+      const prevTriCount = Math.floor(meshData.positions.length / 9);
+      const nextTriCount = Math.floor(nextMesh.positions.length / 9);
+      const prevSlots = triangleSlotRef.current;
+      const prevManual = triangleManualRef.current;
+      const prevManualEntries = Array.from(manualMarksRef.current.entries());
+
       setUndoStack((prev) => {
-        const next = [
-          ...prev.slice(-(MAX_HISTORY - 1)),
+        const next: HistoryEntry[] = [
+          ...prev.slice(-(MAX_STROKE_HISTORY - 1)),
           {
-            mesh: cloneMeshData(meshData),
+            kind: 'mesh',
             label,
+            mesh: cloneMeshData(stripSlotArraysFromMesh(meshData)),
+            slots: new Int8Array(prevSlots),
+            manual: new Uint8Array(prevManual),
+            manualEntries: prevManualEntries,
           },
         ];
         // Keep undo memory bounded under ~200 MB for large multi-plate 3MF models
         let totalBytes = 0;
         for (let i = next.length - 1; i >= 0; i--) {
-          totalBytes += next[i].mesh.positions.byteLength + next[i].mesh.faceToolheads.byteLength;
+          const entry = next[i];
+          if (entry.kind === 'mesh') {
+            totalBytes += entry.mesh.positions.byteLength + entry.slots.byteLength;
+          } else {
+            totalBytes += entry.delta.triIndices.byteLength * 2;
+          }
           if (totalBytes > 200 * 1024 * 1024 && i > 0) {
             return next.slice(i);
           }
         }
         return next;
       });
+
+      // Populate ref-backed triangleSlot / triangleManual without storing them in React state
+      let nextSlots: Int8Array;
+      let nextManual: Uint8Array;
+      const nextManualMap = new Map<number, number>();
+      if (nextMesh.triangleSlot && nextMesh.triangleSlot.length === nextTriCount) {
+        nextSlots = new Int8Array(nextMesh.triangleSlot);
+      } else if (nextTriCount === prevTriCount && prevSlots.length === prevTriCount) {
+        nextSlots = new Int8Array(prevSlots);
+      } else {
+        nextSlots = new Int8Array(nextMesh.faceToolheads);
+      }
+      if (nextMesh.triangleManual && nextMesh.triangleManual.length === nextTriCount) {
+        nextManual = new Uint8Array(nextMesh.triangleManual);
+      } else if (nextTriCount === prevTriCount && prevManual.length === prevTriCount) {
+        nextManual = new Uint8Array(prevManual);
+      } else {
+        nextManual = new Uint8Array(nextTriCount);
+      }
+
+      if (nextMesh.positions === meshData.positions && nextTriCount === prevTriCount) {
+        for (let t = 0; t < nextTriCount; t++) {
+          if (nextMesh.faceToolheads[t] !== meshData.faceToolheads[t]) {
+            nextSlots[t] = nextMesh.faceToolheads[t];
+            nextManual[t] = 1;
+          }
+        }
+      }
+
+      if (nextTriCount === prevTriCount) {
+        manualMarksRef.current.forEach((slotVal, t) => {
+          if (t >= 0 && t < nextTriCount) {
+            nextManualMap.set(t, slotVal);
+          }
+        });
+      }
+      for (let t = 0; t < nextTriCount; t++) {
+        if (nextManual[t] === 1 && nextSlots[t] >= 0 && nextSlots[t] <= 3) {
+          nextManualMap.set(t, nextSlots[t]);
+        }
+      }
+
+      pendingSlotSyncRef.current = {
+        slots: nextSlots,
+        manual: nextManual,
+        manualEntries: Array.from(nextManualMap.entries()),
+      };
       setRedoStack([]);
-      setMeshData(nextMesh);
+      setMeshData(stripSlotArraysFromMesh(nextMesh));
+      setSlotRevision((r) => r + 1);
       showToast(label);
     },
     [meshData, showToast]
@@ -383,14 +1267,74 @@ export function App() {
     setUndoStack((prev) => {
       if (prev.length === 0) return prev;
       const last = prev[prev.length - 1];
+      if (last.kind === 'slot-stroke') {
+        const slots = triangleSlotRef.current;
+        const manual = triangleManualRef.current;
+        const manualMarks = manualMarksRef.current;
+        const { triIndices, prevSlots, prevManual, prevFrozenRgb, prevFrozenHas } = last.delta;
+        const frozenColors = projectionFrozenRef.current ? frozenTriColorsRef.current : null;
+        const frozenHas = projectionFrozenRef.current ? frozenTriHasColorRef.current : null;
+        const restoreFrozen = Boolean(
+          frozenColors &&
+            frozenHas &&
+            frozenColors.length === last.triCount * 3 &&
+            frozenHas.length === last.triCount &&
+            prevFrozenRgb &&
+            prevFrozenHas
+        );
+        if (slots.length === last.triCount && manual.length === last.triCount) {
+          for (let i = 0; i < triIndices.length; i++) {
+            const t = triIndices[i];
+            const ps = prevSlots[i];
+            setSlot(t, ps, null, ps === -1);
+            const pm = prevManual[i];
+            if (pm === 255 || pm === 0) {
+              manualMarks.delete(t);
+              manual[t] = 0;
+            } else {
+              // Note: prevManual stores raw slot index (0..3) when manualMarks was set; for legacy 1/0 fallback use slot
+              const slotMark = pm <= 3 ? pm : Math.max(0, Math.min(3, prevSlots[i]));
+              manualMarks.set(t, slotMark);
+              manual[t] = 1;
+            }
+            if (restoreFrozen && frozenColors && frozenHas && prevFrozenRgb && prevFrozenHas) {
+              const ro = i * 3;
+              const fo = t * 3;
+              frozenColors[fo] = prevFrozenRgb[ro];
+              frozenColors[fo + 1] = prevFrozenRgb[ro + 1];
+              frozenColors[fo + 2] = prevFrozenRgb[ro + 2];
+              frozenHas[t] = prevFrozenHas[i];
+            }
+          }
+          pushColoursToMesh(triIndices);
+        }
+        setRedoStack((r) => [...r.slice(-(MAX_STROKE_HISTORY - 1)), last]);
+        setSlotRevision((rev) => rev + 1);
+        showToast(`Undo: ${last.label}`);
+        return prev.slice(0, -1);
+      }
+
+      const curSlots = triangleSlotRef.current;
+      const curManual = triangleManualRef.current;
+      const curManualEntries = Array.from(manualMarksRef.current.entries());
       setRedoStack((r) => [
-        ...r,
+        ...r.slice(-(MAX_STROKE_HISTORY - 1)),
         {
-          mesh: cloneMeshData(meshData),
+          kind: 'mesh',
           label: last.label,
+          mesh: cloneMeshData(stripSlotArraysFromMesh(meshData)),
+          slots: new Int8Array(curSlots),
+          manual: new Uint8Array(curManual),
+          manualEntries: curManualEntries,
         },
       ]);
-      setMeshData(last.mesh);
+      pendingSlotSyncRef.current = {
+        slots: new Int8Array(last.slots),
+        manual: new Uint8Array(last.manual),
+        manualEntries: last.manualEntries,
+      };
+      setMeshData(stripSlotArraysFromMesh(last.mesh));
+      setSlotRevision((rev) => rev + 1);
       showToast(`Undo: ${last.label}`);
       return prev.slice(0, -1);
     });
@@ -400,14 +1344,73 @@ export function App() {
     setRedoStack((prev) => {
       if (prev.length === 0) return prev;
       const next = prev[prev.length - 1];
+      if (next.kind === 'slot-stroke') {
+        const slots = triangleSlotRef.current;
+        const manual = triangleManualRef.current;
+        const manualMarks = manualMarksRef.current;
+        const { triIndices, nextSlots, nextManual, nextFrozenRgb, nextFrozenHas } = next.delta;
+        const frozenColors = projectionFrozenRef.current ? frozenTriColorsRef.current : null;
+        const frozenHas = projectionFrozenRef.current ? frozenTriHasColorRef.current : null;
+        const restoreFrozen = Boolean(
+          frozenColors &&
+            frozenHas &&
+            frozenColors.length === next.triCount * 3 &&
+            frozenHas.length === next.triCount &&
+            nextFrozenRgb &&
+            nextFrozenHas
+        );
+        if (slots.length === next.triCount && manual.length === next.triCount) {
+          for (let i = 0; i < triIndices.length; i++) {
+            const t = triIndices[i];
+            const ns = nextSlots[i];
+            setSlot(t, ns, null, ns === -1);
+            const nm = nextManual[i];
+            if (nm === 255) {
+              manualMarks.delete(t);
+              manual[t] = 0;
+            } else {
+              const slotMark = nm <= 3 ? nm : Math.max(0, Math.min(3, nextSlots[i]));
+              manualMarks.set(t, slotMark);
+              manual[t] = 1;
+            }
+            if (restoreFrozen && frozenColors && frozenHas && nextFrozenRgb && nextFrozenHas) {
+              const ro = i * 3;
+              const fo = t * 3;
+              frozenColors[fo] = nextFrozenRgb[ro];
+              frozenColors[fo + 1] = nextFrozenRgb[ro + 1];
+              frozenColors[fo + 2] = nextFrozenRgb[ro + 2];
+              frozenHas[t] = nextFrozenHas[i];
+            }
+          }
+          pushColoursToMesh(triIndices);
+        }
+        setUndoStack((u) => [...u.slice(-(MAX_STROKE_HISTORY - 1)), next]);
+        setSlotRevision((rev) => rev + 1);
+        showToast(`Redo: ${next.label}`);
+        return prev.slice(0, -1);
+      }
+
+      const curSlots = triangleSlotRef.current;
+      const curManual = triangleManualRef.current;
+      const curManualEntries = Array.from(manualMarksRef.current.entries());
       setUndoStack((u) => [
-        ...u,
+        ...u.slice(-(MAX_STROKE_HISTORY - 1)),
         {
-          mesh: cloneMeshData(meshData),
+          kind: 'mesh',
           label: next.label,
+          mesh: cloneMeshData(stripSlotArraysFromMesh(meshData)),
+          slots: new Int8Array(curSlots),
+          manual: new Uint8Array(curManual),
+          manualEntries: curManualEntries,
         },
       ]);
-      setMeshData(next.mesh);
+      pendingSlotSyncRef.current = {
+        slots: new Int8Array(next.slots),
+        manual: new Uint8Array(next.manual),
+        manualEntries: next.manualEntries,
+      };
+      setMeshData(stripSlotArraysFromMesh(next.mesh));
+      setSlotRevision((rev) => rev + 1);
       showToast(`Redo: ${next.label}`);
       return prev.slice(0, -1);
     });
@@ -452,26 +1455,38 @@ export function App() {
 
   // Switch Tool cleanly
   const selectTool = (tool: ActiveTool) => {
+    if (
+      tool !== 'ai-assist' &&
+      tool !== 'orbit' &&
+      !projectionFrozenRef.current &&
+      aiProjectionData &&
+      aiReduceProgress === null
+    ) {
+      handleApplyAiProjection();
+    }
     setActiveTool(tool);
     if (tool !== 'transform') setPickPlatePointMode(false);
   };
 
-  // Import .stl / .obj / .3mf
-  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file || importingName) return;
-
+  // Load any model file cleanly, always calling resetAll() before building new geometry
+  const loadModelFile = async (file: File) => {
+    if (importingName) return;
     const ext = file.name.split('.').pop()?.toLowerCase();
     const baseName = file.name.replace(/\.[^.]+$/, '');
+    const loadGen = ++modelGenerationRef.current;
     setImportingName(file.name);
     showToast(`Importing ${file.name}...`);
     await new Promise((resolve) => setTimeout(resolve, 20));
     try {
       const buf = await file.arrayBuffer();
+      if (modelGenerationRef.current !== loadGen) return;
+
       let imported: EditableMeshData;
       let nextPlates: Parsed3MFPlate[] = [];
       let nextPrintSettings: Imported3MFPrintSettings | null = null;
+      let extractedColors: string[] = [];
+      let extractedFilaments: Array<string | undefined> = [];
+
       if (ext === 'stl') {
         imported = parseSTL(buf, baseName);
       } else if (ext === 'obj') {
@@ -479,41 +1494,52 @@ export function App() {
         imported = parseOBJ(text, baseName);
       } else if (ext === '3mf') {
         const res = await parse3MF(buf, baseName);
+        if (modelGenerationRef.current !== loadGen) return;
         imported = res.mesh;
         nextPlates = res.plates;
         nextPrintSettings = res.extractedPrintSettings ?? null;
-        if (res.extractedColors.length > 0 || res.extractedFilaments.length > 0) {
-          setToolheads((prev) =>
-            prev.map((slot, idx) => {
-              const extFil = res.extractedFilaments[idx];
-              const nextFilament: FilamentType =
-                extFil === 'PLA' || extFil === 'PETG' || extFil === 'TPU' || extFil === 'ABS'
-                  ? extFil
-                  : slot.filament;
-              return {
-                ...slot,
-                color: res.extractedColors[idx] ?? slot.color,
-                filament: nextFilament,
-              };
-            })
-          );
-        }
+        extractedColors = res.extractedColors;
+        extractedFilaments = res.extractedFilaments;
       } else {
         showToast(`Unsupported format: .${ext}`);
         return;
       }
 
+      if (modelGenerationRef.current !== loadGen) return;
       if (imported.positions.length < 9) {
         throw new Error('File contains 0 triangles.');
+      }
+
+      const triCount = Math.floor(imported.positions.length / 9);
+      resetAll(triCount);
+
+      if (extractedColors.length > 0 || extractedFilaments.length > 0) {
+        setToolheads((prev) =>
+          prev.map((slot, idx) => {
+            const extFil = extractedFilaments[idx];
+            const nextFilament: FilamentType =
+              extFil === 'PLA' || extFil === 'PETG' || extFil === 'TPU' || extFil === 'ABS'
+                ? extFil
+                : slot.filament;
+            return {
+              ...slot,
+              color: extractedColors[idx] ?? slot.color,
+              filament: nextFilament,
+            };
+          })
+        );
       }
 
       setImportedPlates(nextPlates);
       setActivePlateIndex(0);
       setImportedPrintSettings(nextPrintSettings);
       setSelectedModelIds([]);
+      setHiddenModelIds([]);
+      setEditingModelId(null);
       setPickModelMode(false);
       setPickRangeTarget(null);
       setRangeDimensions([]);
+
       const st = computeMeshStats(imported);
       const detected = extractPlateModels(imported);
       const multiModelNote =
@@ -523,8 +1549,10 @@ export function App() {
       );
       const plateNote =
         nextPlates.length > 1 ? ` • ${nextPlates.length} plates detected` : '';
-      commitState(
-        withOriginalColors(imported),
+      const cleanImported = stripSlotArraysFromMesh(withOriginalColors(imported));
+      setMeshData(cleanImported);
+      setSlotRevision((r) => r + 1);
+      showToast(
         `Imported ${file.name} (${st.triangleCount.toLocaleString()} tris${plateNote}${multiModelNote})`
       );
       setTimeout(() => setCameraFitKey((k) => k + 1), 30);
@@ -533,6 +1561,48 @@ export function App() {
     } finally {
       setImportingName(null);
     }
+  };
+
+  // Import .stl / .obj / .3mf (file picker)
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await loadModelFile(file);
+  };
+
+  // Drag & drop model file onto viewport/shell
+  const handleDropModelFile = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const file = Array.from(e.dataTransfer.files ?? []).find((f) =>
+      /\.(stl|obj|3mf)$/i.test(f.name)
+    );
+    if (!file) return;
+    await loadModelFile(file);
+  };
+
+  // Load built-in example model cleanly with full reset
+  const handleLoadExampleModel = () => {
+    const sample = createGeometricBadgeSample();
+    const triCount = Math.floor(sample.positions.length / 9);
+    resetAll(triCount);
+    setImportedPlates([]);
+    setActivePlateIndex(0);
+    setImportedPrintSettings(null);
+    setSelectedModelIds([]);
+    setHiddenModelIds([]);
+    setEditingModelId(null);
+    setPickModelMode(false);
+    setPickRangeTarget(null);
+    setRangeDimensions([]);
+    const st = computeMeshStats(sample);
+    setRangeBands(
+      generateDefaultRangeBands(st.boundsMin[rangeAxisIdx], st.boundsMax[rangeAxisIdx], 4)
+    );
+    setMeshData(stripSlotArraysFromMesh(withOriginalColors(sample)));
+    setSlotRevision((r) => r + 1);
+    showToast(`Loaded example model (${st.triangleCount.toLocaleString()} tris)`);
+    setTimeout(() => setCameraFitKey((k) => k + 1), 30);
   };
 
   const handleSelectPlate = (nextIdx: number) => {
@@ -712,22 +1782,143 @@ export function App() {
     setRangeBands(generateDefaultRangeBands(activeBoundsMin[idx], activeBoundsMax[idx], 4));
   };
 
+  const buildEffectiveMeshSnapshot = (): EditableMeshData => {
+    const triCount = Math.floor(meshData.positions.length / 9);
+    const curSlots = triangleSlotRef.current;
+    const curManual = triangleManualRef.current;
+    const effFaces = new Uint8Array(triCount);
+    const slotCopy = new Int8Array(triCount);
+    for (let t = 0; t < triCount; t++) {
+      const s = curSlots.length === triCount ? curSlots[t] : -1;
+      slotCopy[t] = s;
+      effFaces[t] = s >= 0 && s <= 3 ? s : (meshData.faceToolheads[t] ?? 0);
+    }
+    return {
+      ...meshData,
+      faceToolheads: effFaces,
+      triangleSlot: slotCopy,
+      triangleManual:
+        curManual.length === triCount ? new Uint8Array(curManual) : new Uint8Array(triCount),
+    };
+  };
+
+  const applyToolResultViaMarkTriangles = (
+    nextSlots: Int8Array | Uint8Array,
+    nextMan: Uint8Array | null,
+    label: string
+  ): boolean => {
+    const triCount = Math.floor(meshData.positions.length / 9);
+    const curSlots = triangleSlotRef.current;
+    const manualMarks = manualMarksRef.current;
+    if (curSlots.length !== triCount || nextSlots.length !== triCount) return false;
+
+    const changedIdx: number[] = [];
+    for (let t = 0; t < triCount; t++) {
+      const wantMark = nextMan ? nextMan[t] === 1 : true;
+      const targetSlot = nextSlots[t];
+      if (!wantMark || targetSlot < 0 || targetSlot > 3) continue;
+      if (curSlots[t] !== targetSlot || manualMarks.get(t) !== targetSlot) {
+        changedIdx.push(t);
+      }
+    }
+    if (changedIdx.length === 0) return false;
+
+    const n = changedIdx.length;
+    const triIndices = new Uint32Array(n);
+    const prevSlotsArr = new Int8Array(n);
+    const nextSlotsArr = new Int8Array(n);
+    const prevManArr = new Uint8Array(n);
+    const nextManArr = new Uint8Array(n);
+    const freezeActive = Boolean(
+      projectionFrozenRef.current &&
+        frozenTriColorsRef.current &&
+        frozenTriHasColorRef.current &&
+        frozenTriColorsRef.current.length === triCount * 3 &&
+        frozenTriHasColorRef.current.length === triCount
+    );
+    const prevFrozenRgb = freezeActive ? new Uint8Array(n * 3) : undefined;
+    const prevFrozenHas = freezeActive ? new Uint8Array(n) : undefined;
+    const nextFrozenRgb = freezeActive ? new Uint8Array(n * 3) : undefined;
+    const nextFrozenHas = freezeActive ? new Uint8Array(n) : undefined;
+    const frozenColors = frozenTriColorsRef.current;
+    const frozenHas = frozenTriHasColorRef.current;
+    const buckets: [number[], number[], number[], number[]] = [[], [], [], []];
+
+    for (let i = 0; i < n; i++) {
+      const t = changedIdx[i];
+      const targetSlot = Math.max(0, Math.min(3, nextSlots[t]));
+      triIndices[i] = t;
+      prevSlotsArr[i] = curSlots[t];
+      nextSlotsArr[i] = targetSlot;
+      prevManArr[i] = manualMarks.has(t) ? manualMarks.get(t)! : 255;
+      nextManArr[i] = targetSlot;
+      if (freezeActive && prevFrozenRgb && prevFrozenHas && frozenColors && frozenHas) {
+        const ro = i * 3;
+        const fo = t * 3;
+        prevFrozenRgb[ro] = frozenColors[fo];
+        prevFrozenRgb[ro + 1] = frozenColors[fo + 1];
+        prevFrozenRgb[ro + 2] = frozenColors[fo + 2];
+        prevFrozenHas[i] = frozenHas[t];
+      }
+      buckets[targetSlot].push(t);
+    }
+
+    for (let s = 0; s < 4; s++) {
+      if (buckets[s].length > 0) {
+        markTriangles(buckets[s], s);
+      }
+    }
+
+    if (freezeActive && nextFrozenRgb && nextFrozenHas && frozenColors && frozenHas) {
+      for (let i = 0; i < n; i++) {
+        const t = changedIdx[i];
+        const ro = i * 3;
+        const fo = t * 3;
+        nextFrozenRgb[ro] = frozenColors[fo];
+        nextFrozenRgb[ro + 1] = frozenColors[fo + 1];
+        nextFrozenRgb[ro + 2] = frozenColors[fo + 2];
+        nextFrozenHas[i] = frozenHas[t];
+      }
+    }
+
+    commitSlotStroke(
+      {
+        triIndices,
+        prevSlots: prevSlotsArr,
+        nextSlots: nextSlotsArr,
+        prevManual: prevManArr,
+        nextManual: nextManArr,
+        prevFrozenRgb,
+        nextFrozenRgb,
+        prevFrozenHas,
+        nextFrozenHas,
+      },
+      label
+    );
+    return true;
+  };
+
   const handleApplyRangePaint = () => {
-    const working = cloneMeshData(meshData);
+    const working = cloneMeshData(buildEffectiveMeshSnapshot());
     const changed = applyAxisRangePaint(working, rangeBands, rangeAxis, selectedModelMask);
     const axisLabel = rangeAxis.toUpperCase();
     const scopeSuffix = selectedModelsLabel ? ` on ${selectedModelsLabel}` : '';
     // Remove all drawn dimensions on the model once user applies Range Paint
     setRangeDimensions([]);
     setPickRangeTarget(null);
-    if (changed) {
-      commitState(
-        working,
-        `Applied ${rangeBands.length}-Zone ${axisLabel}-Range Paint${scopeSuffix}`
-      );
-    } else {
+    if (!changed) {
       showToast(`${axisLabel} ranges already match current colors${scopeSuffix}`);
+      return;
     }
+    const label = `Applied ${rangeBands.length}-Zone ${axisLabel}-Range Paint${scopeSuffix}`;
+    if (
+      working.positions.length === meshData.positions.length &&
+      working.triangleSlot &&
+      applyToolResultViaMarkTriangles(working.triangleSlot, working.triangleManual ?? null, label)
+    ) {
+      return;
+    }
+    commitState(working, label);
   };
 
   // Texture Paint (Whole Body Pattern / Random / Custom Image)
@@ -799,7 +1990,8 @@ export function App() {
     customTile?: CustomTextureTile | null;
     label: string;
   }) => {
-    const res = applyPrintableTexturePaint(meshData, {
+    const meshView = buildEffectiveMeshSnapshot();
+    const res = applyPrintableTexturePaint(meshView, {
       ...opts,
       projectionMode: opts.projectionMode ?? textureProjectionMode,
       printClean: opts.printClean ?? texturePrintClean,
@@ -823,7 +2015,16 @@ export function App() {
       if (res.refinedTriangles > 0) notes.push(`+${res.refinedTriangles.toLocaleString()} refined tris`);
       if (res.cleanedSpecks > 0) notes.push(`${res.cleanedSpecks.toLocaleString()} micro-specks cleaned`);
       const suffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
-      commitState(res.mesh, `${opts.label}${suffix}`);
+      const label = `${opts.label}${suffix}`;
+      if (
+        res.refinedTriangles === 0 &&
+        res.mesh.positions.length === meshData.positions.length &&
+        res.mesh.triangleSlot &&
+        applyToolResultViaMarkTriangles(res.mesh.triangleSlot, res.mesh.triangleManual ?? null, label)
+      ) {
+        return;
+      }
+      commitState(res.mesh, label);
     } else if (texturePreservePainted) {
       showToast('All faces on the active model are already painted — uncheck to overwrite');
     } else {
@@ -1243,6 +2444,1188 @@ export function App() {
     [meshData, selectedModelMask, commitState]
   );
 
+  // AI Assist Paint Helpers & Handlers
+  const selectSavedAiSession = useCallback(async (sessionId: string) => {
+    const gen = modelGenerationRef.current;
+    try {
+      const loaded = await loadAiAssistSession(sessionId);
+      if (!loaded || gen !== modelGenerationRef.current) return;
+      aiCapturePositionsRef.current = new Float32Array(meshDataRef.current.positions);
+      setAiActiveSessionId(sessionId);
+      setAiSessionError(null);
+      setAiCapturedViews((prev) => {
+        revokeCapturedViews(prev);
+        return loaded.views;
+      });
+    } catch (err) {
+      if (gen !== modelGenerationRef.current) return;
+      setAiSessionError((err as Error).message || 'Failed to load saved session.');
+    }
+  }, []);
+
+  // Refresh saved sessions from IndexedDB when mount or mesh positions change
+  useEffect(() => {
+    if (projectionFrozenRef.current) {
+      return;
+    }
+    let cancelled = false;
+    const gen = modelGenerationRef.current;
+    const skipAuto = skipNextAutoSessionRef.current;
+    skipNextAutoSessionRef.current = false;
+    const meshHash = computeMeshFileHash(meshData.positions);
+
+    (async () => {
+      try {
+        const list = await listAiAssistSessions();
+        if (cancelled || gen !== modelGenerationRef.current || projectionFrozenRef.current) return;
+        setAiSavedSessions(list);
+
+        if (skipAuto) {
+          return;
+        }
+
+        const activeSummary = list.find((s) => s.sessionId === aiActiveSessionId);
+        if (activeSummary && activeSummary.fileHash === meshHash) {
+          return;
+        }
+
+        const matching = list.find((s) => s.fileHash === meshHash) ?? null;
+        if (matching) {
+          const loaded = await loadAiAssistSession(matching.sessionId);
+          if (
+            cancelled ||
+            gen !== modelGenerationRef.current ||
+            projectionFrozenRef.current ||
+            !loaded
+          ) {
+            return;
+          }
+          aiCapturePositionsRef.current = new Float32Array(meshDataRef.current.positions);
+          setAiActiveSessionId(matching.sessionId);
+          setAiCapturedViews((prev) => {
+            revokeCapturedViews(prev);
+            return loaded.views;
+          });
+        }
+      } catch {
+        // IndexedDB unavailable in non-browser environment
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [meshData.positions]);
+
+  useEffect(() => {
+    return () => {
+      revokeCapturedViews(aiCapturedViewsRef.current);
+      revokeImportedRowsUrls(aiImportedRowsRef.current);
+      revokePreviewUrls(aiPreviewUrlsRef.current);
+      for (const r of aiRawImportsRef.current) {
+        if (r.originalUrl) URL.revokeObjectURL(r.originalUrl);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    (window as unknown as Record<string, unknown>).__SBS_AI_ASSIST_VIEWS__ =
+      aiCapturedViews;
+  }, [aiCapturedViews]);
+
+  const sharedToolheadHexes = useMemo<[string, string, string, string]>(
+    () => [
+      toolheads[0]?.color ?? '#FFFFFF',
+      toolheads[1]?.color ?? '#06B6D4',
+      toolheads[2]?.color ?? '#F97316',
+      toolheads[3]?.color ?? '#1E293B',
+    ],
+    [toolheads]
+  );
+
+  useEffect(() => () => cancelAiReduceWorker(), [cancelAiReduceWorker]);
+
+  // Reset first-run T0-T3 cluster seeding only when mesh triangle count changes externally
+  const aiMeshTriCount = Math.floor(meshData.positions.length / 9);
+  useEffect(() => {
+    if (prevAiMeshTriCountRef.current === aiMeshTriCount) return;
+    prevAiMeshTriCountRef.current = aiMeshTriCount;
+    cancelAiReduceWorker();
+    aiReductionSeededRef.current = false;
+    aiLastAssignmentRowsRef.current = [];
+    nextClusterIdCounterRef.current = 0;
+    setAiReduction(null);
+    setAiClusterToToolhead([]);
+    setAiPinnedClusters({});
+    setAiHighlightedCluster(null);
+  }, [aiMeshTriCount, cancelAiReduceWorker]);
+
+  const aiTriToolheads: Uint8Array | null = useMemo(() => {
+    if (!aiReduction || aiReduction.clusters.length === 0) return null;
+    if (aiClusterToToolhead.length !== aiReduction.clusters.length) return null;
+    return buildTriToolheadsFromMapping(
+      aiReduction.triCluster,
+      aiReduction.clusters.length,
+      aiClusterToToolhead
+    );
+  }, [aiReduction, aiClusterToToolhead]);
+
+  const aiAssignment: ToolheadAssignmentResult | null = useMemo(() => {
+    if (!aiReduction || aiReduction.clusters.length === 0) return null;
+    if (aiClusterToToolhead.length !== aiReduction.clusters.length) return null;
+    return buildAssignmentResultFromMapping(
+      aiReduction,
+      aiClusterToToolhead,
+      sharedToolheadHexes,
+      aiPinnedClusters,
+      aiTriToolheads
+    );
+  }, [aiReduction, aiClusterToToolhead, sharedToolheadHexes, aiPinnedClusters, aiTriToolheads]);
+
+  aiAssignmentRef.current = aiAssignment;
+  aiLastAssignmentRowsRef.current = aiAssignment?.rows ?? [];
+
+  const aiViewportColorOverride = useMemo(() => {
+    if (!aiProjectionData) return null;
+    return {
+      mode: aiPreviewMode,
+      projectionData: aiProjectionData,
+      showUnassigned: aiShowUnassigned,
+      triToolheads: aiAssignment?.triToolheads ?? null,
+      triCluster: aiReduction?.triCluster ?? null,
+      highlightedCluster: aiHighlightedCluster,
+    };
+  }, [
+    aiProjectionData,
+    aiPreviewMode,
+    aiShowUnassigned,
+    aiAssignment?.triToolheads,
+    aiReduction?.triCluster,
+    aiHighlightedCluster,
+  ]);
+
+  useEffect(() => {
+    (window as unknown as Record<string, unknown>).__SBS_AI_ASSIST_PROJECTION__ =
+      aiProjectionData;
+  }, [aiProjectionData]);
+
+  useEffect(() => {
+    (window as unknown as Record<string, unknown>).__SBS_AI_ASSIST_REDUCTION__ = {
+      reduction: aiReduction,
+      assignment: aiAssignment,
+      toolheadHexes: sharedToolheadHexes,
+      highlightedCluster: aiHighlightedCluster,
+    };
+  }, [aiReduction, aiAssignment, sharedToolheadHexes, aiHighlightedCluster]);
+
+  useEffect(() => {
+    (window as unknown as Record<string, unknown>).__SBS_DEBUG__ = {
+      getTriangleSlot: () => triangleSlotRef.current,
+      getTriangleManual: () => triangleManualRef.current,
+      getManualMarks: () => Array.from(manualMarksRef.current.entries()),
+      getManualEditCount: () => manualMarksRef.current.size,
+      getModelGeneration: () => modelGenerationRef.current,
+      getClusterCounter: () => nextClusterIdCounterRef.current,
+      getMountGuard: () => getMountGuardState(),
+      isProjectionFrozen: () => projectionFrozenRef.current,
+      getFrozenColorInfo: () => ({
+        hasColors: Boolean(frozenTriColorsRef.current),
+        len: frozenTriColorsRef.current?.length ?? 0,
+      }),
+      pushColoursToMesh: (dirtyTris?: ArrayLike<number> | null) => pushColoursToMesh(dirtyTris),
+      validatePipelineMesh: (context: string) => validatePipelineMesh(context),
+      markTriangles: (indices: number[], slot: number) => markTriangles(indices, slot),
+      applyManualMarks: () => applyManualMarks(),
+      resetAll: (triCount: number) => resetAll(triCount),
+      setTriangleSlotForTest: (nextSlots: Int8Array | Uint8Array) => {
+        triangleSlotRef.current = new Int8Array(nextSlots);
+        const triCount = Math.floor(meshDataRef.current.positions.length / 9);
+        const ok = validateSlotsOnce(triangleSlotRef.current, triCount, 'test');
+        if (ok) {
+          setRuntimeError((prev) => (prev?.source === 'slot-mismatch' ? null : prev));
+        }
+        enqueueDirtyTrisRef.current?.();
+        setSlotRevision((r) => r + 1);
+      },
+    };
+  }, [validateSlotsOnce, markTriangles, applyManualMarks, resetAll]);
+
+  const applyColorReductionRun = useCallback(
+    (proj: AiAssistTriangleProjectionData, isFirstRun: boolean) => {
+      cancelAiReduceWorker();
+      const gen = modelGenerationRef.current;
+      const jobId = ++aiReduceJobIdRef.current;
+      const worker = new Worker(
+        new URL('./workers/aiAssistReduce.worker.ts', import.meta.url),
+        { type: 'module' }
+      );
+      aiReduceWorkerRef.current = worker;
+      setAiReduceProgress({
+        restart: 0,
+        totalRestarts: 10,
+        iteration: 0,
+        maxIterations: 40,
+        percent: 0,
+      });
+
+      worker.onmessage = (ev: MessageEvent<ReduceWorkerResponse>) => {
+        const msg = ev.data;
+        if (gen !== modelGenerationRef.current || msg.jobId !== aiReduceJobIdRef.current) {
+          if (gen !== modelGenerationRef.current) {
+            worker.terminate();
+            if (aiReduceWorkerRef.current === worker) aiReduceWorkerRef.current = null;
+          }
+          return;
+        }
+        if (msg.type === 'progress') {
+          setAiReduceProgress(msg.progress);
+          return;
+        }
+        if (aiReduceWorkerRef.current === worker) {
+          worker.terminate();
+          aiReduceWorkerRef.current = null;
+        }
+        setAiReduceProgress(null);
+
+        if (msg.type === 'error') {
+          showToast(`Colour clustering failed: ${msg.message}`);
+          return;
+        }
+
+        const rawRed = msg.result;
+        const baseClusterIdx = nextClusterIdCounterRef.current;
+        const red: ColorReductionResult = {
+          ...rawRed,
+          clusters: rawRed.clusters.map((c, idx) => ({
+            ...c,
+            clusterIndex: baseClusterIdx + idx,
+          })),
+        };
+        nextClusterIdCounterRef.current = baseClusterIdx + rawRed.clusters.length;
+        setAiReduction(red);
+        setAiHighlightedCluster(null);
+        if (red.clusters.length === 0) {
+          setAiPinnedClusters({});
+          setAiClusterToToolhead([]);
+          return;
+        }
+        const nextPins = isFirstRun
+          ? {}
+          : carryPinsAcrossRecluster(aiLastAssignmentRowsRef.current, rawRed.clusters);
+        const { nextSlots, clusterToToolhead } = reconcileToolheadsWithReduction(
+          toolheadsRef.current,
+          rawRed,
+          nextPins,
+          isFirstRun,
+          aiClusterToToolheadRef.current
+        );
+        const nextSlotHexes = nextSlots.map((t) => t.color) as [string, string, string, string];
+        const nextAssign = buildAssignmentResultFromMapping(
+          rawRed,
+          clusterToToolhead,
+          nextSlotHexes,
+          nextPins
+        );
+        aiReductionSeededRef.current = true;
+        toolheadsRef.current = nextSlots;
+        setToolheads(nextSlots);
+        setAiPinnedClusters(nextPins);
+        setAiClusterToToolhead(clusterToToolhead);
+        const triCount = Math.floor(meshDataRef.current.positions.length / 9);
+        if (nextAssign.triToolheads.length === triCount) {
+          // LAYER 2 (derived): Build fixed snapped integer RGB palette & seed sampled triangles via snapToPalette
+          const validPaletteSlots = Array.from(new Set<number>(clusterToToolhead));
+          const validPaletteSet = new Set<number>(validPaletteSlots);
+          const snappedSlotPalette = buildSnappedPalette(nextSlotHexes);
+
+          if (triangleSlotRef.current.length !== triCount) {
+            triangleSlotRef.current = new Int8Array(triCount).fill(-1);
+          }
+          if (triangleManualRef.current.length !== triCount) {
+            triangleManualRef.current = new Uint8Array(triCount);
+          }
+          const slots = triangleSlotRef.current;
+          const manualMarks = manualMarksRef.current;
+
+          const seededMask = new Uint8Array(triCount);
+          for (let t = 0; t < triCount; t++) {
+            if (manualMarks.has(t)) continue;
+            const isAssigned = proj.triStatus[t] === 1 || proj.triStatus[t] === 2;
+            seededMask[t] = isAssigned ? 1 : 0;
+            if (isAssigned && nextAssign.triToolheads[t] <= 3) {
+              setSlot(t, nextAssign.triToolheads[t], validPaletteSet);
+            } else {
+              setSlot(t, -1, validPaletteSet, true);
+            }
+          }
+
+          // Log per-view and per-slot accepted sample counts
+          if (aiLastViewInputsRef.current.length > 0) {
+            logViewSlotSamples(aiLastViewInputsRef.current, slots, 4);
+          }
+
+          // LAYER 3 (fill): Nearest-slot BFS + disconnected-shell fallback + invariant assertions
+          fillSlotsMultiSourceBFS({
+            positions: meshDataRef.current.positions,
+            faceParts: meshDataRef.current.faceParts ?? null,
+            slots,
+            setSlot: (triIdx, slotIdx) => setSlot(triIdx, slotIdx, validPaletteSet),
+            seededMask,
+            sampleCounts: proj.sampleCounts,
+            manualMarks,
+            validPaletteIndices: validPaletteSlots,
+          });
+
+          // Snap projection filledColors to exact palette entry of each slot (no blended RGBs)
+          for (let t = 0; t < triCount; t++) {
+            if (manualMarks.has(t)) continue;
+            const s = slots[t];
+            if (s >= 0 && s <= 3 && snappedSlotPalette[s]) {
+              const rgb = snappedSlotPalette[s];
+              const o = t * 3;
+              proj.filledColors[o] = rgb[0];
+              proj.filledColors[o + 1] = rgb[1];
+              proj.filledColors[o + 2] = rgb[2];
+            }
+          }
+
+          // LAYER 4 (manual): Apply manual paint marks LAST so nothing overwrites them
+          applyManualMarks();
+          validateSlotsOnce(slots, triCount, 'reduction');
+          setSlotRevision((r) => r + 1);
+          pushColoursToMesh(null, { toolheads: nextSlots });
+          validatePipelineMesh('reduction');
+        }
+      };
+
+      worker.onerror = (err) => {
+        if (gen !== modelGenerationRef.current || jobId !== aiReduceJobIdRef.current) return;
+        if (aiReduceWorkerRef.current === worker) {
+          worker.terminate();
+          aiReduceWorkerRef.current = null;
+        }
+        setAiReduceProgress(null);
+        showToast(`Colour clustering error: ${err.message || 'Worker failed'}`);
+      };
+
+      const curMesh = meshDataRef.current;
+      const curManual = new Uint8Array(proj.triStatus.length);
+      manualMarksRef.current.forEach((_, t) => {
+        if (t >= 0 && t < curManual.length) curManual[t] = 1;
+      });
+      const posCopy = new Float32Array(curMesh.positions);
+      const filledCopy = new Float32Array(proj.filledColors);
+      const statusCopy = new Uint8Array(proj.triStatus);
+      const sampleCountsCopy = new Uint32Array(proj.sampleCounts);
+      const rawAssignedCopy = new Uint8Array(proj.rawAssigned);
+      const facePartsCopy = curMesh.faceParts ? new Uint32Array(curMesh.faceParts) : undefined;
+      const transfers: ArrayBuffer[] = [
+        posCopy.buffer,
+        filledCopy.buffer,
+        statusCopy.buffer,
+        curManual.buffer,
+        sampleCountsCopy.buffer,
+        rawAssignedCopy.buffer,
+      ];
+      if (facePartsCopy) transfers.push(facePartsCopy.buffer);
+      worker.postMessage(
+        {
+          jobId,
+          positions: posCopy,
+          filledColors: filledCopy,
+          triStatus: statusCopy,
+          triangleManual: curManual,
+          sampleCounts: sampleCountsCopy,
+          rawAssigned: rawAssignedCopy,
+          faceParts: facePartsCopy,
+          threshold: aiClusterThresholdRef.current,
+        },
+        transfers
+      );
+    },
+    [cancelAiReduceWorker, applyManualMarks, setSlot, validateSlotsOnce, pushColoursToMesh, validatePipelineMesh]
+  );
+
+  // Samples the painted views and rewrites per-triangle projected colours; gated behind projectionFrozen
+  const projectFromImages = useCallback(
+    async (
+      rawImports: RawImportedFileRecord[],
+      capturedViews: Partial<Record<AiAssistViewName, AiAssistCapturedView>>,
+      targetMesh: EditableMeshData,
+      isCancelled: () => boolean
+    ) => {
+      if (projectionFrozenRef.current) {
+        return;
+      }
+      const gen = modelGenerationRef.current;
+
+      if (rawImports.length === 0) {
+        cancelAiReduceWorker();
+        setAiImportedRows((prev) => {
+          revokeImportedRowsUrls(prev);
+          return [];
+        });
+        setAiProjectionData(null);
+        setAiReduction(null);
+        setAiClusterToToolhead([]);
+        setAiPinnedClusters({});
+        setAiHighlightedCluster(null);
+        aiReductionSeededRef.current = false;
+        setAiPreviewUrls((prev) => {
+          revokePreviewUrls(prev);
+          return {};
+        });
+        pushColoursToMesh();
+        return;
+      }
+
+      const evaluated: AiAssistImportedView[] = [];
+      const backProjectInputs: BackProjectViewInput[] = [];
+
+      for (const raw of rawImports) {
+        if (!raw.assignedView) {
+          evaluated.push({
+            id: raw.id,
+            fileName: raw.fileName,
+            originalUrl: raw.originalUrl,
+            srcWidth: raw.srcWidth,
+            srcHeight: raw.srcHeight,
+            assignedView: null,
+            status: 'unassigned',
+            previewMode: raw.previewMode,
+          });
+          continue;
+        }
+
+        const storedView = capturedViews[raw.assignedView];
+        if (!storedView) {
+          evaluated.push({
+            id: raw.id,
+            fileName: raw.fileName,
+            originalUrl: raw.originalUrl,
+            srcWidth: raw.srcWidth,
+            srcHeight: raw.srcHeight,
+            assignedView: raw.assignedView,
+            status: 'needs_recapture',
+            errorMessage: 're-capture needed',
+            previewMode: raw.previewMode,
+          });
+          continue;
+        }
+
+        const resampledRes = validateAndResampleImage(
+          raw.srcRgba,
+          raw.srcWidth,
+          raw.srcHeight,
+          storedView.resolution.width,
+          storedView.resolution.height
+        );
+
+        if (!resampledRes.ok) {
+          evaluated.push({
+            id: raw.id,
+            fileName: raw.fileName,
+            originalUrl: raw.originalUrl,
+            srcWidth: raw.srcWidth,
+            srcHeight: raw.srcHeight,
+            assignedView: raw.assignedView,
+            status: 'rejected_aspect',
+            errorMessage: resampledRes.error,
+            previewMode: 'original',
+          });
+          continue;
+        }
+
+        const res = resampledRes.result;
+        const aligned = alignImportedImageToSilhouette(
+          res.rgba,
+          res.width,
+          res.height,
+          storedView.idBuffer
+        );
+        const reg = computeRegistrationIoU(
+          aligned.rgba,
+          storedView.idBuffer,
+          aligned.backgroundRgb
+        );
+        const resampledUrl = await rgbaToPngObjectUrl(aligned.rgba, res.width, res.height);
+        const differenceUrl = await rgbaToPngObjectUrl(
+          reg.differenceRgba,
+          res.width,
+          res.height
+        );
+        if (isCancelled() || gen !== modelGenerationRef.current || projectionFrozenRef.current) {
+          URL.revokeObjectURL(resampledUrl);
+          URL.revokeObjectURL(differenceUrl);
+          return;
+        }
+
+        const status = reg.flagged ? 'low_iou' : 'ok';
+        evaluated.push({
+          id: raw.id,
+          fileName: raw.fileName,
+          originalUrl: raw.originalUrl,
+          srcWidth: raw.srcWidth,
+          srcHeight: raw.srcHeight,
+          assignedView: raw.assignedView,
+          status,
+          scaleFactor: res.scaleFactor,
+          resampledRgba: aligned.rgba,
+          resampledUrl,
+          differenceUrl,
+          iou: reg.iou,
+          acceptedAnyway: raw.acceptedAnyway,
+          previewMode: raw.previewMode,
+        });
+
+        if (!reg.flagged || raw.acceptedAnyway) {
+          backProjectInputs.push({
+            rowId: raw.id,
+            viewName: raw.assignedView,
+            idBuffer: storedView.idBuffer,
+            depthBuffer: storedView.depthBuffer,
+            cameraMatrix: storedView.cameraMatrix,
+            cameraWorldMatrix: storedView.cameraWorldMatrix,
+            projectionMatrix: storedView.projectionMatrix,
+            rgba: aligned.rgba,
+            width: res.width,
+            height: res.height,
+          });
+        }
+      }
+
+      if (isCancelled() || gen !== modelGenerationRef.current || projectionFrozenRef.current) return;
+      aiLastViewInputsRef.current = backProjectInputs;
+      setAiImportedRows((prev) => {
+        revokeImportedRowsUrls(prev);
+        return evaluated;
+      });
+
+      if (backProjectInputs.length > 0) {
+        const proj = backProjectAndFillMeshColors(
+          targetMesh,
+          backProjectInputs,
+          0,
+          manualMarksRef.current
+        );
+        if (!isCancelled() && gen === modelGenerationRef.current && !projectionFrozenRef.current) {
+          setAiProjectionData(proj);
+          applyManualMarks();
+          pushColoursToMesh();
+          validatePipelineMesh('projectFromImages');
+          applyColorReductionRun(proj, !aiReductionSeededRef.current);
+        }
+      } else {
+        setAiProjectionData(null);
+        setAiReduction(null);
+        setAiClusterToToolhead([]);
+        setAiPinnedClusters({});
+        setAiHighlightedCluster(null);
+        setAiPreviewUrls((prev) => {
+          revokePreviewUrls(prev);
+          return {};
+        });
+        pushColoursToMesh();
+      }
+    },
+    [cancelAiReduceWorker, applyManualMarks, applyColorReductionRun, pushColoursToMesh]
+  );
+
+  // Evaluate imported files against current session views & back-project whenever either changes (unless frozen)
+  useEffect(() => {
+    if (projectionFrozenRef.current) {
+      return;
+    }
+    if (skipNextProjectionEffectRef.current) {
+      skipNextProjectionEffectRef.current = false;
+      return;
+    }
+    let cancelled = false;
+    void projectFromImages(aiRawImports, aiCapturedViews, meshData, () => cancelled);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [aiRawImports, aiCapturedViews, meshData, projectFromImages]);
+
+  // Render offscreen 5-camera preview whenever projection, unified T0-T3 palette, frozen palette, or preview toggles change
+  const aiPreviewRenderSeqRef = useRef<number>(0);
+  useEffect(() => {
+    let cancelled = false;
+    const gen = modelGenerationRef.current;
+    const previewFn = aiAssistPreviewRef.current;
+    if (!aiProjectionData || !previewFn) {
+      return;
+    }
+
+    const seq = ++aiPreviewRenderSeqRef.current;
+    const delayMs = 180;
+    const timer = window.setTimeout(() => {
+      if (cancelled || gen !== modelGenerationRef.current || seq !== aiPreviewRenderSeqRef.current) {
+        return;
+      }
+      if (aiPreviewInFlightRef.current) {
+        aiPreviewDirtyWhileBusyRef.current = true;
+        return;
+      }
+      aiPreviewInFlightRef.current = true;
+      aiPreviewDirtyWhileBusyRef.current = false;
+      setAiPreviewBusy(true);
+      const curSlots = triangleSlotRef.current;
+      const previewSlots =
+        curSlots.length === stats.triangleCount ? curSlots : aiAssignment?.triToolheads ?? null;
+      const frozenCols = projectionFrozenRef.current ? frozenTriColorsRef.current : null;
+      const frozenMask = projectionFrozenRef.current ? frozenTriHasColorRef.current : null;
+
+      previewFn(
+        aiProjectionData,
+        aiPreviewMode,
+        aiShowUnassigned,
+        previewSlots,
+        sharedToolheadHexes,
+        frozenCols,
+        frozenMask
+      )
+        .then((urls) => {
+          if (
+            cancelled ||
+            gen !== modelGenerationRef.current ||
+            seq !== aiPreviewRenderSeqRef.current
+          ) {
+            revokePreviewUrls(urls);
+            return;
+          }
+          setAiPreviewUrls((prev) => {
+            revokePreviewUrls(prev);
+            return urls;
+          });
+        })
+        .catch((err) => {
+          if (!cancelled && gen === modelGenerationRef.current) {
+            showToast(`Preview render failed: ${(err as Error).message}`);
+          }
+        })
+        .finally(() => {
+          aiPreviewInFlightRef.current = false;
+          if (gen === modelGenerationRef.current && aiPreviewDirtyWhileBusyRef.current) {
+            aiPreviewDirtyWhileBusyRef.current = false;
+            setAiPreviewRerunSeq((v) => v + 1);
+            return;
+          }
+          if (
+            !cancelled &&
+            gen === modelGenerationRef.current &&
+            seq === aiPreviewRenderSeqRef.current
+          ) {
+            setAiPreviewBusy(false);
+          }
+        });
+    }, delayMs);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    aiProjectionData,
+    aiPreviewMode,
+    aiShowUnassigned,
+    aiAssignment?.triToolheads,
+    slotRevision,
+    stats.triangleCount,
+    sharedToolheadHexes,
+    projectionFrozen,
+    frozenColorRevision,
+    aiPreviewRerunSeq,
+  ]);
+
+  const aiCapturedList = useMemo(
+    () =>
+      AI_ASSIST_VIEWS.map((name) => aiCapturedViews[name]).filter(
+        (v): v is AiAssistCapturedView => Boolean(v)
+      ),
+    [aiCapturedViews]
+  );
+
+  const aiCoverage = useMemo(() => {
+    if (aiCapturedList.length === 0) return null;
+    return computeAiAssistCoverage(aiCapturedList, stats.triangleCount, 1);
+  }, [aiCapturedList, stats.triangleCount]);
+
+  const missingAiViews = useMemo(
+    () => AI_ASSIST_VIEWS.filter((v) => !aiCapturedViews[v]),
+    [aiCapturedViews]
+  );
+
+  const showAiCoverageWarning = Boolean(
+    aiCoverage && aiCoverage.percent < 80 && missingAiViews.length > 0
+  );
+
+  const aiUsedToolheadSet = useMemo(() => {
+    if (!aiAssignment || aiAssignment.rows.length === 0) return null;
+    return new Set<ToolheadId>(aiAssignment.rows.map((r) => r.toolhead));
+  }, [aiAssignment]);
+
+  const aiPreFillUnassignedCount = useMemo(
+    () => (aiProjectionData ? aiProjectionData.preFillUnassignedCount : 0),
+    [aiProjectionData]
+  );
+
+  // One source of truth: export always reads ref-backed triangleSlot
+  const effectiveExportMesh = useMemo(() => {
+    const slots = triangleSlotRef.current;
+    if (slots.length === stats.triangleCount) {
+      const synced = new Uint8Array(stats.triangleCount);
+      for (let t = 0; t < stats.triangleCount; t++) {
+        const s = slots[t];
+        synced[t] = s >= 0 && s <= 3 ? s : (meshData.faceToolheads[t] ?? 0);
+      }
+      return {
+        ...meshData,
+        faceToolheads: synced,
+      };
+    }
+    return meshData;
+  }, [meshData, stats.triangleCount, slotRevision]);
+
+  const aiPromptText = useMemo(() => {
+    const explicitPalette = aiPalette.filter(
+      (row) => row.partName.trim().length > 0 || row.hex.trim().length > 0
+    );
+    return buildAiAssistPrompt(aiSelectedViews, explicitPalette, aiPromptStyle);
+  }, [aiSelectedViews, aiPalette, aiPromptStyle]);
+
+  const handleToggleAiView = (view: AiAssistViewName) => {
+    setAiSelectedViews((prev) => {
+      const exists = prev.includes(view);
+      if (exists && prev.length <= 1) {
+        return prev;
+      }
+      const next = exists ? prev.filter((v) => v !== view) : [...prev, view];
+      return AI_ASSIST_VIEWS.filter((v) => next.includes(v));
+    });
+  };
+
+  const handleUpdateAiPaletteRow = (
+    id: string,
+    field: 'partName' | 'hex',
+    value: string
+  ) => {
+    setAiPalette((prev) =>
+      prev.map((row) => (row.id === id ? { ...row, [field]: value } : row))
+    );
+  };
+
+  const handleRemoveAiPaletteRow = (id: string) => {
+    setAiPalette((prev) => prev.filter((row) => row.id !== id));
+  };
+
+  const handleAddAiPaletteRow = (anchorRect?: {
+    top: number;
+    left: number;
+    bottom: number;
+    right: number;
+  }) => {
+    const newId = `palette-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setAiPalette((prev) => [
+      ...prev,
+      {
+        id: newId,
+        partName: `Color ${prev.length + 1}`,
+        hex: '#38BDF8',
+      },
+    ]);
+    if (anchorRect) {
+      setColorPickerState({
+        kind: 'palette',
+        paletteId: newId,
+        rect: anchorRect,
+      });
+    }
+  };
+
+  const handleCaptureAiAssistViews = async () => {
+    const captureFn = aiAssistCaptureRef.current;
+    if (!captureFn || aiCaptureBusy) return;
+    if (aiSelectedViews.length === 0) {
+      showToast('Select at least 1 view to capture');
+      return;
+    }
+    const gen = modelGenerationRef.current;
+    const capturePositionsSnapshot = new Float32Array(meshDataRef.current.positions);
+    setAiCaptureBusy(true);
+    setAiSessionError(null);
+    try {
+      const ordered = AI_ASSIST_VIEWS.filter((v) => aiSelectedViews.includes(v));
+      const captured = await captureFn(ordered, meshData.name);
+      if (gen !== modelGenerationRef.current) {
+        revokeCapturedViews(captured);
+        return;
+      }
+      projectionFrozenRef.current = false;
+      setProjectionFrozen(false);
+      frozenTriColorsRef.current = null;
+      frozenTriHasColorRef.current = null;
+      aiCapturePositionsRef.current = capturePositionsSnapshot;
+      setAiCapturedViews((prev) => {
+        revokeCapturedViews(prev);
+        return captured;
+      });
+      const count = Object.keys(captured).length;
+
+      const fileHash = computeMeshFileHash(meshData.positions);
+      const saveRes = await saveAiAssistSession({
+        modelId: sanitizeAiAssistModelName(meshData.name),
+        modelName: meshData.name,
+        fileHash,
+        triangleCount: stats.triangleCount,
+        capturedViews: captured,
+      });
+      if (gen !== modelGenerationRef.current) return;
+      setAiSavedSessions(saveRes.sessions);
+      if (saveRes.ok && saveRes.sessions[0]) {
+        setAiActiveSessionId(saveRes.sessions[0].sessionId);
+        showToast(`Captured & saved ${count} clean ${AI_ASSIST_RESOLUTION}×${AI_ASSIST_RESOLUTION} views`);
+      } else if (saveRes.quotaExceeded) {
+        const msg =
+          saveRes.error ??
+          'Storage quota exceeded. Delete an old saved session and capture again.';
+        setAiSessionError(msg);
+        showToast(msg);
+      } else {
+        if (saveRes.error) setAiSessionError(saveRes.error);
+        showToast(`Captured ${count} clean ${AI_ASSIST_RESOLUTION}×${AI_ASSIST_RESOLUTION} views`);
+      }
+    } catch (err) {
+      if (gen === modelGenerationRef.current) {
+        showToast(`Capture failed: ${(err as Error).message}`);
+      }
+    } finally {
+      if (gen === modelGenerationRef.current) {
+        setAiCaptureBusy(false);
+      }
+    }
+  };
+
+  const handleImportAiColourImages = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    const added: RawImportedFileRecord[] = [];
+    for (const file of files) {
+      try {
+        const decoded = await decodeImageFileToRgba(file);
+        const originalUrl = URL.createObjectURL(file);
+        const matched = matchViewFromFilename(file.name);
+        added.push({
+          id: `ai-imp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          fileName: file.name,
+          originalUrl,
+          srcWidth: decoded.width,
+          srcHeight: decoded.height,
+          srcRgba: decoded.rgba,
+          assignedView: matched,
+          acceptedAnyway: false,
+          previewMode: 'imported',
+        });
+      } catch (err) {
+        showToast(`Could not read ${file.name}: ${(err as Error).message}`);
+      }
+    }
+
+    if (added.length > 0) {
+      setAiRawImports((prev) => [...prev, ...added]);
+    }
+  };
+
+  const handleAssignImportedView = (id: string, nextView: AiAssistViewName | null) => {
+    setAiRawImports((prev) =>
+      prev.map((r) =>
+        r.id === id ? { ...r, assignedView: nextView, acceptedAnyway: false } : r
+      )
+    );
+  };
+
+  const handleAcceptFlaggedIoU = (id: string) => {
+    setAiRawImports((prev) =>
+      prev.map((r) => (r.id === id ? { ...r, acceptedAnyway: true } : r))
+    );
+  };
+
+  const handleChangeImportedPreviewMode = (
+    id: string,
+    mode: 'original' | 'imported' | 'difference'
+  ) => {
+    setAiRawImports((prev) =>
+      prev.map((r) => (r.id === id ? { ...r, previewMode: mode } : r))
+    );
+  };
+
+  const handleRemoveImportedRow = (id: string) => {
+    setAiRawImports((prev) => {
+      const removed = prev.find((r) => r.id === id);
+      if (removed?.originalUrl) URL.revokeObjectURL(removed.originalUrl);
+      return prev.filter((r) => r.id !== id);
+    });
+  };
+
+  const handleAssignClusterToolhead = (clusterIdx: number, targetTh: ToolheadId) => {
+    if (!aiReduction) return;
+    const { nextMapping, nextPinnedMap } = assignClusterToToolheadSlot(
+      aiClusterToToolhead,
+      clusterIdx,
+      targetTh,
+      aiPinnedClusters
+    );
+    setAiClusterToToolhead(nextMapping);
+    setAiPinnedClusters(nextPinnedMap);
+    const slotHexes = toolheads.map((t) => t.color) as [string, string, string, string];
+    const nextAssign = buildAssignmentResultFromMapping(
+      aiReduction,
+      nextMapping,
+      slotHexes,
+      nextPinnedMap
+    );
+    const triCount = Math.floor(meshDataRef.current.positions.length / 9);
+    if (nextAssign.triToolheads.length === triCount && triangleSlotRef.current.length === triCount) {
+      const slots = triangleSlotRef.current;
+      const manualMarks = manualMarksRef.current;
+      const validPaletteSlots = Array.from(new Set<number>(nextMapping));
+      const validPaletteSet = new Set<number>(validPaletteSlots);
+      const freezeActive = Boolean(
+        projectionFrozenRef.current &&
+          frozenTriColorsRef.current &&
+          frozenTriHasColorRef.current &&
+          frozenTriColorsRef.current.length === triCount * 3 &&
+          frozenTriHasColorRef.current.length === triCount
+      );
+      const slotRgbBytes = slotHexes.map((hex) => parseHexBytes(hex));
+      const frozenColors = frozenTriColorsRef.current;
+      const frozenHas = frozenTriHasColorRef.current;
+      for (let t = 0; t < triCount; t++) {
+        if (manualMarks.has(t)) continue;
+        const s = nextAssign.triToolheads[t] <= 3 ? nextAssign.triToolheads[t] : -1;
+        setSlot(t, s, validPaletteSet, s === -1);
+        if (freezeActive && frozenColors && frozenHas) {
+          if (s >= 0 && s <= 3 && slotRgbBytes[s]) {
+            const fo = t * 3;
+            frozenColors[fo] = slotRgbBytes[s][0];
+            frozenColors[fo + 1] = slotRgbBytes[s][1];
+            frozenColors[fo + 2] = slotRgbBytes[s][2];
+            frozenHas[t] = 1;
+          } else {
+            frozenHas[t] = 0;
+          }
+        }
+      }
+      assertSlotsInPalette(slots, validPaletteSlots, manualMarks);
+      applyManualMarks();
+      if (freezeActive) {
+        setFrozenColorRevision((r) => r + 1);
+      }
+      setSlotRevision((r) => r + 1);
+      pushColoursToMesh();
+      validatePipelineMesh('reassignToolhead');
+    }
+  };
+
+  const handleApplyAiProjection = () => {
+    const triCount = Math.floor(meshDataRef.current.positions.length / 9);
+    if (triCount <= 0 || !aiProjectionData || aiReduceProgress !== null) return;
+    const snap = freezeProjectionTriangleColors({
+      triCount,
+      projectionData: aiProjectionData,
+      mode: aiPreviewMode,
+      showUnassigned: aiShowUnassigned,
+      forceRawFallback,
+      slots: triangleSlotRef.current,
+      assignSlots: aiAssignmentRef.current?.triToolheads ?? null,
+      manualMask: triangleManualRef.current,
+      manualMarks: manualMarksRef.current,
+      toolheadHexes: sharedToolheadHexes,
+    });
+    frozenTriColorsRef.current = snap.colors;
+    frozenTriHasColorRef.current = snap.hasColor;
+    projectionFrozenRef.current = true;
+    setProjectionFrozen(true);
+    setFrozenColorRevision((r) => r + 1);
+    showToast(
+      `Projection applied (${snap.coloredCount.toLocaleString()} triangles frozen${
+        snap.hasUncoloredTriangles
+          ? `, ${snap.uncoloredCount.toLocaleString()} uncolored`
+          : ''
+      })`
+    );
+    pushColoursToMesh(null, { projectionFrozen: true });
+    validatePipelineMesh('apply');
+  };
+
+  const handleTogglePinCluster = (clusterIdx: number) => {
+    const currentTh = aiClusterToToolhead[clusterIdx];
+    if (currentTh === undefined) return;
+    setAiPinnedClusters((prev) => {
+      const next = { ...prev };
+      if (next[clusterIdx] !== undefined) {
+        delete next[clusterIdx];
+      } else {
+        next[clusterIdx] = currentTh;
+      }
+      return next;
+    });
+  };
+
+  const handleReclusterAiColors = () => {
+    if (aiReduceProgress !== null) return;
+    if (!aiProjectionData && aiLastViewInputsRef.current.length === 0) return;
+
+    // 1. Un-freeze projection state and discard frozen triangle colours
+    projectionFrozenRef.current = false;
+    setProjectionFrozen(false);
+    frozenTriColorsRef.current = null;
+    frozenTriHasColorRef.current = null;
+    setFrozenColorRevision((r) => r + 1);
+
+    // 2. Discard every manual edit
+    manualMarksRef.current.clear();
+    if (triangleManualRef.current.length > 0) {
+      triangleManualRef.current.fill(0);
+    }
+
+    // 3. Restore the model transform that was used for the captures
+    const curMesh = meshDataRef.current;
+    let targetMesh = curMesh;
+    const capturePos = aiCapturePositionsRef.current;
+    if (
+      capturePos &&
+      capturePos.length === curMesh.positions.length &&
+      !meshPositionsMatch(curMesh.positions, capturePos)
+    ) {
+      const restored = stripSlotArraysFromMesh({
+        ...curMesh,
+        positions: new Float32Array(capturePos),
+      });
+      skipNextProjectionEffectRef.current = true;
+      skipNextAutoSessionRef.current = true;
+      meshDataRef.current = restored;
+      setMeshData(restored);
+      targetMesh = restored;
+    }
+
+    // 4. Re-run the projection & colour reduction exactly as today
+    if (aiLastViewInputsRef.current.length > 0) {
+      const proj = backProjectAndFillMeshColors(
+        targetMesh,
+        aiLastViewInputsRef.current,
+        0,
+        manualMarksRef.current
+      );
+      setAiProjectionData(proj);
+      pushColoursToMesh(null, { projectionFrozen: false });
+      validatePipelineMesh('recluster');
+      applyColorReductionRun(proj, false);
+    } else if (aiProjectionData) {
+      pushColoursToMesh(null, { projectionFrozen: false });
+      validatePipelineMesh('recluster');
+      applyColorReductionRun(aiProjectionData, false);
+    } else {
+      pushColoursToMesh(null, { projectionFrozen: false });
+      validatePipelineMesh('recluster');
+    }
+  };
+
+  const handleCancelAiRecluster = () => {
+    cancelAiReduceWorker();
+    showToast('Re-cluster cancelled — previous slot assignment kept');
+  };
+
+  const handleDeleteSavedSession = async (sessionId: string) => {
+    try {
+      const updated = await deleteAiAssistSession(sessionId);
+      setAiSavedSessions(updated);
+      setAiSessionError(null);
+      if (aiActiveSessionId === sessionId) {
+        if (updated[0]) {
+          await selectSavedAiSession(updated[0].sessionId);
+        } else {
+          setAiActiveSessionId(null);
+          setAiCapturedViews((prev) => {
+            revokeCapturedViews(prev);
+            return {};
+          });
+        }
+      }
+      showToast('Deleted saved AI Assist session');
+    } catch (err) {
+      showToast(`Failed to delete session: ${(err as Error).message}`);
+    }
+  };
+
+  const handleCopyAiPrompt = async () => {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(aiPromptText);
+      } else if (aiPromptTextareaRef.current) {
+        aiPromptTextareaRef.current.select();
+        document.execCommand('copy');
+      }
+      showToast('AI Assist prompt copied to clipboard');
+    } catch {
+      if (aiPromptTextareaRef.current) {
+        aiPromptTextareaRef.current.select();
+        document.execCommand('copy');
+      }
+      showToast('AI Assist prompt copied to clipboard');
+    }
+  };
+
+  const handleDownloadAiImages = () => {
+    if (aiCapturedList.length === 0) {
+      showToast('Capture views first before downloading');
+      return;
+    }
+    aiCapturedList.forEach((cap, idx) => {
+      window.setTimeout(() => {
+        const url = URL.createObjectURL(cap.pngBlob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = cap.fileName;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }, idx * 120);
+    });
+    showToast(`Downloading ${aiCapturedList.length} PNG ${aiCapturedList.length === 1 ? 'image' : 'images'}`);
+  };
+
+  const handleExportAiPreviewPngs = () => {
+    const entries = AI_ASSIST_VIEWS.map((viewName) => ({
+      viewName,
+      url: aiPreviewUrls[viewName],
+    })).filter((e): e is { viewName: AiAssistViewName; url: string } => Boolean(e.url));
+
+    if (entries.length === 0) {
+      showToast('No preview images available to export');
+      return;
+    }
+
+    entries.forEach(({ viewName, url }, idx) => {
+      window.setTimeout(() => {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = getAiAssistPreviewFileName(meshData.name, viewName);
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      }, idx * 120);
+    });
+    showToast(`Exporting ${entries.length} preview PNGs (${aiPreviewMode})`);
+  };
+
   const handleSnapPlatePreset = (preset: 'center' | 'fl' | 'fr' | 'bl' | 'br' | 'drop-z') => {
     if (preset === 'drop-z') {
       const dropped = moveMeshToPlatePoint(
@@ -1305,13 +3688,60 @@ export function App() {
   };
 
   const updateSlot = (id: ToolheadId, patch: Partial<ToolheadSlot>) => {
-    setToolheads((prev) => prev.map((s) => (s.id === id ? { ...s, ...patch } : s)));
+    const nextToolheads = toolheadsRef.current.map((s) =>
+      s.id === id ? { ...s, ...patch } : s
+    );
+    toolheadsRef.current = nextToolheads;
+    setToolheads(nextToolheads);
+    if (patch.color !== undefined) {
+      livePalettePreviewRef.current?.(null);
+      const triCount = Math.floor(meshDataRef.current.positions.length / 9);
+      const frozenColors = frozenTriColorsRef.current;
+      const frozenHas = frozenTriHasColorRef.current;
+      const slots = triangleSlotRef.current;
+      const manualMarks = manualMarksRef.current;
+      let nextFrozenRev = frozenColorRevisionRef.current;
+      if (
+        projectionFrozenRef.current &&
+        frozenColors &&
+        frozenHas &&
+        frozenColors.length === triCount * 3 &&
+        frozenHas.length === triCount &&
+        slots.length === triCount
+      ) {
+        const [rawR, rawG, rawB] = parseHexBytes(patch.color);
+        const fr = Math.max(0, Math.min(255, Math.round(rawR) || 0));
+        const fg = Math.max(0, Math.min(255, Math.round(rawG) || 0));
+        const fb = Math.max(0, Math.min(255, Math.round(rawB) || 0));
+        for (let t = 0; t < triCount; t++) {
+          if (slots[t] === id || manualMarks.get(t) === id) {
+            const fo = t * 3;
+            frozenColors[fo] = fr;
+            frozenColors[fo + 1] = fg;
+            frozenColors[fo + 2] = fb;
+            frozenHas[t] = 1;
+          }
+        }
+        nextFrozenRev = frozenColorRevisionRef.current + 1;
+        frozenColorRevisionRef.current = nextFrozenRev;
+        setFrozenColorRevision(nextFrozenRev);
+      }
+      pushColoursToMesh(null, {
+        toolheads: nextToolheads,
+        frozenColorRevision: nextFrozenRev,
+      });
+      validatePipelineMesh('paletteEdit');
+    }
   };
 
   const totalTris = Math.max(1, stats.triangleCount);
 
   return (
-    <div className="studio-shell">
+    <div
+      className="studio-shell"
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={handleDropModelFile}
+    >
       {/* Hidden File Input */}
       <input
         ref={fileInputRef}
@@ -1342,6 +3772,14 @@ export function App() {
             title="Import .stl, .obj, or .3mf"
           >
             <Upload className="w-3.5 h-3.5" /> Import
+          </button>
+          <button
+            type="button"
+            className="top-btn"
+            onClick={handleLoadExampleModel}
+            title="Load built-in example model (resets workspace)"
+          >
+            <Box className="w-3.5 h-3.5" /> Example
           </button>
 
           <div className="v-sep" />
@@ -1425,6 +3863,15 @@ export function App() {
             <Compass className="w-4 h-4" />
             <span>Orbit</span>
           </button>
+          <button
+            type="button"
+            className={`tool-btn ${activeTool === 'transform' ? 'active' : ''}`}
+            onClick={() => selectTool('transform')}
+            title="Transform & Scale — Rotate X/Y/Z, Scale & Move anywhere on Plate"
+          >
+            <Move3d className="w-4 h-4" />
+            <span>Transform</span>
+          </button>
 
           <div className="tool-section-label paint">PAINT</div>
           <button
@@ -1473,52 +3920,82 @@ export function App() {
             <span>Texture Paint</span>
           </button>
 
-          <div className="tool-section-label prep">PREP</div>
           <button
             type="button"
-            className={`tool-btn ${activeTool === 'transform' ? 'active' : ''}`}
-            onClick={() => selectTool('transform')}
-            title="Transform & Scale — Rotate X/Y/Z, Scale & Move anywhere on Plate"
+            className={`tool-btn ai-assist-highlight ${activeTool === 'ai-assist' ? 'active' : ''}`}
+            onClick={() => selectTool('ai-assist')}
+            title="AI Assist Paint — Capture clean 1024x1024 views and generate Gemini coloring prompt"
           >
-            <Move3d className="w-4 h-4" />
-            <span>Transform</span>
+            <Wand2 className="w-4 h-4" />
+            <span>AI Assist Paint</span>
           </button>
         </aside>
 
         {/* CENTER 3D VIEWPORT */}
         <main className="viewport-stage">
-          <Viewport3D
-            meshData={meshData}
-            secondaryMesh={null}
-            secondaryOffset={[0, 0, 0]}
-            toolheads={toolheads}
-            activeToolhead={activeToolhead}
-            activeTool={activeTool}
-            brushRadius={brushRadius}
-            brushAngleFalloff={brushAngleFalloff}
-            precisionEditMode={precisionEditMode}
-            precisionBrushRadius={precisionBrushRadius}
-            fillMode={fillMode}
-            fillAngleThreshold={fillAngleThreshold}
-            fillMatchColor={fillMatchColor}
-            showBuildPlate={showBuildPlate}
-            showBuildVolume={showBuildVolume}
-            showWireframe={showWireframe}
-            showOverhangs={showOverhangs}
-            showZContours={showZContours}
-            cameraFitKey={cameraFitKey}
-            selectedModelMask={selectedModelMask}
-            hiddenModelMask={hiddenModelMask}
-            pickModelMode={pickModelMode}
-            onPickModelAtTriangle={handlePickModelAtTriangle}
-            pickRangePoint={activePickRangePoint}
-            rangeDimensions={activeTool === 'height' ? rangeDimensions : []}
-            onPickRangePointComplete={handlePickRangePointComplete}
-            onCommitMesh={(next, label) => commitState(next, label)}
-            pickPlatePointMode={activeTool === 'transform' && pickPlatePointMode}
-            onMoveModelToPlatePoint={handleMoveModelToPlatePoint}
-            onHoverInfo={setHoverInfo}
-          />
+          <ViewportErrorBoundary
+            loopBroken={remountLoopBroken}
+            onError={reportViewportError}
+            runtimeError={runtimeError}
+          >
+            <Viewport3D
+              meshData={meshData}
+              secondaryMesh={null}
+              secondaryOffset={[0, 0, 0]}
+              toolheads={toolheads}
+              activeToolhead={activeToolhead}
+              activeTool={activeTool}
+              brushRadius={brushRadius}
+              brushAngleFalloff={brushAngleFalloff}
+              precisionEditMode={precisionEditMode}
+              precisionBrushRadius={precisionBrushRadius}
+              fillMode={fillMode}
+              fillAngleThreshold={fillAngleThreshold}
+              fillMatchColor={fillMatchColor}
+              showBuildPlate={showBuildPlate}
+              showBuildVolume={showBuildVolume}
+              showWireframe={showWireframe}
+              showOverhangs={showOverhangs}
+              showZContours={showZContours}
+              cameraFitKey={cameraFitKey}
+              selectedModelMask={selectedModelMask}
+              hiddenModelMask={hiddenModelMask}
+              pickModelMode={pickModelMode}
+              onPickModelAtTriangle={handlePickModelAtTriangle}
+              pickRangePoint={activePickRangePoint}
+              rangeDimensions={activeTool === 'height' ? rangeDimensions : []}
+              onPickRangePointComplete={handlePickRangePointComplete}
+              onCommitMesh={(next, label) => commitState(next, label)}
+              triangleSlotRef={triangleSlotRef}
+              triangleManualRef={triangleManualRef}
+              manualMarksRef={manualMarksRef}
+              markTriangles={markTriangles}
+              unmarkTriangles={unmarkTriangles}
+              resetViewportResourcesRef={resetViewportResourcesRef}
+              onCommitSlotStroke={commitSlotStroke}
+              slotRevision={slotRevision}
+              forceRawFallback={forceRawFallback}
+              onRuntimeError={reportViewportError}
+              onPerfMetrics={setPerfMetrics}
+              enqueueDirtyTrisRef={enqueueDirtyTrisRef}
+              pickPlatePointMode={activeTool === 'transform' && pickPlatePointMode}
+              onMoveModelToPlatePoint={handleMoveModelToPlatePoint}
+              onHoverInfo={setHoverInfo}
+              aiAssistCaptureRef={aiAssistCaptureRef}
+              aiAssistPreviewRef={aiAssistPreviewRef}
+              aiViewportColorOverride={aiViewportColorOverride}
+              projectionFrozen={projectionFrozen}
+              projectionFrozenRef={projectionFrozenRef}
+              toolheadsRef={toolheadsRef}
+              frozenTriColorsRef={frozenTriColorsRef}
+              frozenTriHasColorRef={frozenTriHasColorRef}
+              frozenColorRevision={frozenColorRevision}
+              pushColoursToMeshRef={pushColoursToMeshRef}
+              livePalettePreviewRef={livePalettePreviewRef}
+              validatePipelineMeshRef={validatePipelineMeshRef}
+              onPipelineStatusError={(msg) => setToast(msg)}
+            />
+          </ViewportErrorBoundary>
 
           {/* Top-left Viewport Status Toast & Coordinates */}
           <div className="viewport-status-bar">
@@ -1771,6 +4248,34 @@ export function App() {
 
         {/* RIGHT SIDEBAR: TOOLHEADS, TOOL SETTINGS, TRANSFORM, REPAIR */}
         <aside className="right-sidebar">
+          {runtimeError && activeTool !== 'ai-assist' && (
+            <section
+              className="panel-card border border-rose-500/60 bg-rose-950/30"
+              data-testid="panel-runtime-error"
+              role="status"
+            >
+              <div className="panel-head">
+                <h3 className="text-rose-300">Error ({runtimeError.source})</h3>
+                <div className="flex items-center gap-1.5">
+                  {forceRawFallback && <span className="badge-warn">Raw fallback</span>}
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    onClick={clearRuntimeError}
+                    title="Dismiss error"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+              <p className="text-[11px] text-rose-200">{runtimeError.message}</p>
+              {runtimeError.stack && (
+                <pre className="text-[10px] leading-tight whitespace-pre-wrap break-all text-rose-300/80 max-h-24 overflow-auto mono">
+                  {runtimeError.stack}
+                </pre>
+              )}
+            </section>
+          )}
           {/* 1. SNAPMAKER U1 4-TOOLHEAD PALETTE */}
           <section className="panel-card">
             <div className="panel-head">
@@ -1784,11 +4289,15 @@ export function App() {
             <div className="toolhead-list">
               {toolheads.map((slot) => {
                 const isSelected = activeToolhead === slot.id;
+                const isUnusedInAi =
+                  aiUsedToolheadSet !== null && !aiUsedToolheadSet.has(slot.id);
                 const pct = ((stats.toolheadTriangles[slot.id] / totalTris) * 100).toFixed(0);
                 return (
                   <div
                     key={slot.id}
-                    className={`toolhead-row ${isSelected ? 'selected' : ''}`}
+                    className={`toolhead-row ${isSelected ? 'selected' : ''} ${
+                      isUnusedInAi ? 'unused' : ''
+                    }`}
                     onClick={() => setActiveToolhead(slot.id)}
                   >
                     <div className="toolhead-top">
@@ -1798,11 +4307,13 @@ export function App() {
                         style={{ backgroundColor: slot.color }}
                         onClick={(e) => {
                           e.stopPropagation();
+                          livePalettePreviewRef.current?.(null);
                           const r = e.currentTarget.getBoundingClientRect();
                           setColorPickerState((prev) =>
-                            prev?.slotId === slot.id
+                            prev?.kind === 'slot' && prev.slotId === slot.id
                               ? null
                               : {
+                                  kind: 'slot',
                                   slotId: slot.id,
                                   rect: { top: r.top, left: r.left, bottom: r.bottom, right: r.right },
                                 }
@@ -1811,7 +4322,16 @@ export function App() {
                         title={`Change ${slot.code} color (${slot.color})`}
                         aria-label={`Change ${slot.code} color`}
                       />
+                      <HexSyncInput
+                        className="slot-hex-input mono"
+                        value={slot.color}
+                        ariaLabel={`${slot.code} hex`}
+                        onCommitHex={(hex) => updateSlot(slot.id, { color: hex })}
+                      />
                       <span className="slot-code mono">{slot.code}</span>
+                      {isUnusedInAi && (
+                        <span className="slot-unused-badge mono">Unused</span>
+                      )}
                       <input
                         type="text"
                         className="slot-name-input"
@@ -1866,7 +4386,9 @@ export function App() {
                       ? 'TEXTURE PAINT'
                       : activeTool === 'transform'
                         ? 'TRANSFORM & SCALE'
-                        : activeTool}
+                        : activeTool === 'ai-assist'
+                          ? 'AI ASSIST PAINT'
+                          : activeTool}
               </span>
             </div>
 
@@ -1874,14 +4396,39 @@ export function App() {
               <div className="settings-stack">
                 <div className="setting-item">
                   <div className="setting-label">
+                    <span>Brush Slot</span>
+                    <span className="mono">T{activeToolhead}</span>
+                  </div>
+                  <div className="segmented-row" role="group" aria-label="Brush slot">
+                    {toolheads.map((th) => (
+                      <button
+                        key={th.id}
+                        type="button"
+                        className={`seg-btn inline-flex items-center justify-center gap-1.5 ${
+                          activeToolhead === th.id ? 'active' : ''
+                        }`}
+                        onClick={() => setActiveToolhead(th.id)}
+                        title={`Paint with Slot T${th.id} (${th.name})`}
+                      >
+                        <span
+                          className="inline-block w-2.5 h-2.5 rounded-full border border-white/30"
+                          style={{ backgroundColor: th.color }}
+                        />
+                        <span>T{th.id}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="setting-item">
+                  <div className="setting-label">
                     <span>Brush Radius</span>
                     <span className="mono">{brushRadius.toFixed(1)} mm</span>
                   </div>
                   <input
                     type="range"
-                    min={1}
+                    min={0.2}
                     max={35}
-                    step={0.5}
+                    step={0.1}
                     value={brushRadius}
                     onChange={(e) => setBrushRadius(Number(e.target.value))}
                   />
@@ -1954,8 +4501,7 @@ export function App() {
                       ))}
                     </div>
                     <p className="panel-hint">
-                      Click any face to fill by angle, or hold &amp; drag left click to select an
-                      area and paint on release.
+                      Click any face to flood-fill connected faces within the edge angle threshold.
                     </p>
                   </div>
                 )}
@@ -2697,7 +5243,13 @@ export function App() {
                   </div>
                   {(['x', 'y', 'z'] as const).map((ax) => (
                     <div key={ax} className="rot-axis-row">
-                      <span className="rot-axis-badge mono">{ax.toUpperCase()}</span>
+                      <span
+                        className={`rot-axis-badge mono ${
+                          ax === 'x' ? 'axis-text-x' : ax === 'y' ? 'axis-text-y' : ''
+                        }`}
+                      >
+                        {ax.toUpperCase()}
+                      </span>
                       {[-90, -45, 45, 90].map((deg) => (
                         <button
                           key={deg}
@@ -2723,7 +5275,9 @@ export function App() {
                       <button
                         key={`custom-${ax}`}
                         type="button"
-                        className="mini-btn"
+                        className={`mini-btn ${
+                          ax === 'x' ? 'axis-text-x' : ax === 'y' ? 'axis-text-y' : ''
+                        }`}
                         onClick={() => handleRotateAxis(ax, transformRotAngle)}
                       >
                         Rot {ax.toUpperCase()}
@@ -2763,7 +5317,7 @@ export function App() {
 
                   <div className="xyz-input-grid">
                     <label className="xyz-cell">
-                      <span>X mm</span>
+                      <span className="axis-text-x">X mm</span>
                       <input
                         type="number"
                         step={1}
@@ -2773,7 +5327,7 @@ export function App() {
                       />
                     </label>
                     <label className="xyz-cell">
-                      <span>Y mm</span>
+                      <span className="axis-text-y">Y mm</span>
                       <input
                         type="number"
                         step={1}
@@ -2820,7 +5374,7 @@ export function App() {
                     ) : (
                       <>
                         <label className="xyz-cell">
-                          <span>X %</span>
+                          <span className="axis-text-x">X %</span>
                           <input
                             type="number"
                             step={5}
@@ -2832,7 +5386,7 @@ export function App() {
                           />
                         </label>
                         <label className="xyz-cell">
-                          <span>Y %</span>
+                          <span className="axis-text-y">Y %</span>
                           <input
                             type="number"
                             step={5}
@@ -2913,7 +5467,7 @@ export function App() {
 
                   <div className="xyz-input-grid">
                     <label className="xyz-cell">
-                      <span>Pos X</span>
+                      <span className="axis-text-x">Pos X</span>
                       <input
                         type="number"
                         step={5}
@@ -2923,7 +5477,7 @@ export function App() {
                       />
                     </label>
                     <label className="xyz-cell">
-                      <span>Pos Y</span>
+                      <span className="axis-text-y">Pos Y</span>
                       <input
                         type="number"
                         step={5}
@@ -3002,6 +5556,911 @@ export function App() {
                 </div>
               </div>
             )}
+
+            {activeTool === 'ai-assist' && (
+              <div className="settings-stack">
+                {/* 1. Views */}
+                <div className="setting-item">
+                  <div className="setting-label">
+                    <span>1. Views</span>
+                    <span className="mono text-[10px] text-slate-400">
+                      {aiSelectedViews.length} selected
+                    </span>
+                  </div>
+                  <div className="ai-views-row">
+                    {AI_ASSIST_VIEWS.map((viewName) => {
+                      const isChecked = aiSelectedViews.includes(viewName);
+                      const isLast = isChecked && aiSelectedViews.length <= 1;
+                      return (
+                        <label
+                          key={viewName}
+                          className={`ai-view-pill ${isChecked ? 'active' : ''}`}
+                          title={isLast ? 'At least one view is required' : `Include ${viewName} view`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            disabled={isLast}
+                            onChange={() => handleToggleAiView(viewName)}
+                          />
+                          <span>{viewName}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* 2. Resolution */}
+                <div className="setting-item">
+                  <div className="setting-label">
+                    <span>2. Resolution</span>
+                    <span className="mono text-cyan-300">
+                      {AI_ASSIST_RESOLUTION} x {AI_ASSIST_RESOLUTION}
+                    </span>
+                  </div>
+                </div>
+
+                {/* 3. Style & Palette */}
+                <div className="setting-item">
+                  <div className="setting-label">
+                    <span>3. Style &amp; Palette</span>
+                    <button
+                      type="button"
+                      className="mini-btn accent inline-flex items-center gap-1"
+                      onClick={(e) => {
+                        const r = e.currentTarget.getBoundingClientRect();
+                        handleAddAiPaletteRow({
+                          top: r.top,
+                          left: r.left,
+                          bottom: r.bottom,
+                          right: r.right,
+                        });
+                      }}
+                    >
+                      <Plus className="w-3 h-3" /> Add colour
+                    </button>
+                  </div>
+                  <div className="ai-style-row">
+                    <span className="text-[11px] text-slate-300">Style</span>
+                    <select
+                      className="cad-select text-xs flex-1"
+                      aria-label="Prompt colour style"
+                      value={aiPromptStyle}
+                      onChange={(e) =>
+                        setAiPromptStyle(e.target.value as AiAssistPromptStyle)
+                      }
+                    >
+                      {AI_ASSIST_PROMPT_STYLES.map((styleOpt) => (
+                        <option key={styleOpt} value={styleOpt}>
+                          {styleOpt}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {aiPalette.length > 0 && (
+                    <div className="ai-palette-list">
+                      {aiPalette.map((row) => {
+                        const safeHex = /^#[0-9a-fA-F]{6}$/.test(normalizePaletteHex(row.hex))
+                          ? normalizePaletteHex(row.hex)
+                          : '#38BDF8';
+                        return (
+                          <div key={row.id} className="ai-palette-row">
+                            <button
+                              type="button"
+                              className="swatch-picker"
+                              style={{ backgroundColor: safeHex }}
+                              title={`Pick colour for ${row.partName || 'part'} (${safeHex})`}
+                              aria-label={`Pick colour for ${row.partName || 'part'}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const r = e.currentTarget.getBoundingClientRect();
+                                setColorPickerState((prev) =>
+                                  prev?.kind === 'palette' && prev.paletteId === row.id
+                                    ? null
+                                    : {
+                                        kind: 'palette',
+                                        paletteId: row.id,
+                                        rect: {
+                                          top: r.top,
+                                          left: r.left,
+                                          bottom: r.bottom,
+                                          right: r.right,
+                                        },
+                                      }
+                                );
+                              }}
+                            />
+                            <input
+                              type="text"
+                              className="cad-input text-xs"
+                              value={row.partName}
+                              placeholder="Part name"
+                              aria-label="Part name"
+                              onChange={(e) =>
+                                handleUpdateAiPaletteRow(row.id, 'partName', e.target.value)
+                              }
+                            />
+                            <HexSyncInput
+                              className="slot-hex-input mono"
+                              value={row.hex}
+                              ariaLabel={`Hex colour for ${row.partName || 'part'}`}
+                              onCommitHex={(hex) =>
+                                handleUpdateAiPaletteRow(row.id, 'hex', hex)
+                              }
+                            />
+                            <button
+                              type="button"
+                              className="ai-remove-btn"
+                              title="Remove colour"
+                              aria-label="Remove colour"
+                              onClick={() => handleRemoveAiPaletteRow(row.id)}
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* 4. Capture views & thumbnail strip */}
+                <button
+                  type="button"
+                  className="btn-primary w-full inline-flex items-center justify-center gap-1.5"
+                  onClick={handleCaptureAiAssistViews}
+                  disabled={aiCaptureBusy || aiSelectedViews.length === 0}
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  {aiCaptureBusy ? 'Capturing views...' : 'Capture views'}
+                </button>
+
+                {aiCapturedList.length > 0 && (
+                  <div className="ai-thumb-strip">
+                    {aiCapturedList.map((cap) => (
+                      <div key={cap.view} className="ai-thumb-card">
+                        <img
+                          src={cap.previewUrl}
+                          alt={cap.fileName}
+                          className="ai-thumb-img"
+                        />
+                        <span className="ai-thumb-name mono" title={cap.fileName}>
+                          {cap.fileName}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* 5. Coverage & pipeline counts */}
+                <div
+                  className={`ai-coverage-line ${showAiCoverageWarning ? 'warn' : ''}`}
+                >
+                  {aiCoverage ? (
+                    <>
+                      <span className="font-semibold">
+                        Triangles covered: {aiCoverage.percent.toFixed(1)}% (
+                        {aiCoverage.visibleTriangles.toLocaleString()} /{' '}
+                        {aiCoverage.totalTriangles.toLocaleString()})
+                      </span>
+                      <span>
+                        Silhouette pixels: {aiCoverage.silhouettePercent.toFixed(1)}% (
+                        {aiCoverage.coveredSilhouettePixels.toLocaleString()} /{' '}
+                        {aiCoverage.totalSilhouettePixels.toLocaleString()})
+                      </span>
+                      {aiProjectionData && (
+                        <>
+                          <span className="mono text-[10px] text-slate-300">
+                            Zero-sample (pre-fill):{' '}
+                            {aiProjectionData.preFillUnassignedCount.toLocaleString()} |
+                            Still unassigned:{' '}
+                            {aiProjectionData.stillUnassignedCount.toLocaleString()} (
+                            {aiProjectionData.unassignedAreaPercent.toFixed(1)}% area) |
+                            Shadow-rejected:{' '}
+                            {aiProjectionData.shadowRejectedCount.toLocaleString()} |
+                            Shadow pairs merged:{' '}
+                            {(aiReduction?.shadowMergedCount ?? 0).toLocaleString()}
+                          </span>
+                          {aiProjectionData.perViewAssignedCounts.length > 0 && (
+                            <span className="mono text-[10px] text-slate-300">
+                              Assigned per view:{' '}
+                              {aiProjectionData.perViewAssignedCounts
+                                .map((v) => `${v.viewLabel}: ${v.count.toLocaleString()}`)
+                                .join(' | ')}
+                            </span>
+                          )}
+                          {projectionFrozen && (
+                            <span className="mono text-[10px] text-emerald-300 font-semibold">
+                              Projection: applied
+                            </span>
+                          )}
+                        </>
+                      )}
+                      {showAiCoverageWarning && (
+                        <span className="text-[10px]">
+                          Warning: triangle coverage is below 80% — missing view
+                          {missingAiViews.length > 1 ? 's' : ''}:{' '}
+                          {missingAiViews.join(', ')}.
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    <span className="text-slate-400">
+                      Coverage: — (click Capture views to measure)
+                    </span>
+                  )}
+                </div>
+
+                {/* 6. Copy prompt, Download images & prompt textarea */}
+                <div className="ai-action-row">
+                  <button
+                    type="button"
+                    className="mini-btn accent inline-flex items-center justify-center gap-1"
+                    onClick={handleCopyAiPrompt}
+                  >
+                    <Copy className="w-3.5 h-3.5" /> Copy prompt
+                  </button>
+                  <button
+                    type="button"
+                    className="mini-btn inline-flex items-center justify-center gap-1"
+                    onClick={handleDownloadAiImages}
+                    disabled={aiCapturedList.length === 0}
+                  >
+                    <Download className="w-3.5 h-3.5" /> Download images
+                  </button>
+                </div>
+
+                <textarea
+                  ref={aiPromptTextareaRef}
+                  readOnly
+                  className="ai-prompt-textarea mono"
+                  value={aiPromptText}
+                  rows={12}
+                  aria-label="Generated AI Assist prompt"
+                />
+
+                {/* STAGE 2: Import, Sessions, Registration, Back-projection & Preview */}
+                <div className="ai-import-divider">
+                  <div className="setting-label">
+                    <span>Import &amp; Back-Projection</span>
+                    <span className="mono text-[10px] text-slate-400">
+                      {aiSavedSessions.length}/3 sessions
+                    </span>
+                  </div>
+
+                  {aiSessionError && (
+                    <div className="ai-coverage-line warn">
+                      <span className="text-[10px] font-semibold">{aiSessionError}</span>
+                    </div>
+                  )}
+
+                  {aiSavedSessions.length > 0 && (
+                    <div className="ai-sessions-list">
+                      {aiSavedSessions.map((sess) => {
+                        const isActive = sess.sessionId === aiActiveSessionId;
+                        const timeLabel = new Date(sess.timestamp).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        });
+                        return (
+                          <div
+                            key={sess.sessionId}
+                            className={`ai-session-row ${isActive ? 'active' : ''}`}
+                          >
+                            <button
+                              type="button"
+                              className="ai-session-pick"
+                              onClick={() => selectSavedAiSession(sess.sessionId)}
+                              title={`Session ${sess.sessionId} (${sess.views.join(', ')})`}
+                            >
+                              <span className="font-semibold truncate">
+                                {sess.modelName} ({timeLabel})
+                              </span>
+                              <span className="mono text-[9.5px] text-slate-400 truncate">
+                                {sess.views.join(', ')} • #{sess.fileHash.slice(0, 8)}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="ai-remove-btn"
+                              title="Delete saved session"
+                              aria-label="Delete saved session"
+                              onClick={() => handleDeleteSavedSession(sess.sessionId)}
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <input
+                    ref={aiImportFileInputRef}
+                    type="file"
+                    multiple
+                    accept="image/*"
+                    className="hidden"
+                    onChange={handleImportAiColourImages}
+                  />
+                  <button
+                    type="button"
+                    className="btn-primary w-full inline-flex items-center justify-center gap-1.5"
+                    onClick={() => aiImportFileInputRef.current?.click()}
+                  >
+                    <ImagePlus className="w-3.5 h-3.5" />
+                    Import colour images
+                  </button>
+
+                  {aiImportedRows.length > 0 && (
+                    <div className="ai-import-list">
+                      {aiImportedRows.map((row) => {
+                        const stored = row.assignedView
+                          ? aiCapturedViews[row.assignedView]
+                          : undefined;
+                        const activeThumbUrl =
+                          row.previewMode === 'original' && stored?.previewUrl
+                            ? stored.previewUrl
+                            : row.previewMode === 'difference' && row.differenceUrl
+                              ? row.differenceUrl
+                              : row.resampledUrl ?? row.originalUrl;
+                        const viewDiag = aiProjectionData?.viewDiagnosticsByRowId[row.id];
+                        const isZeroAccepted = Boolean(
+                          viewDiag && viewDiag.acceptedPixels === 0
+                        );
+                        const isFlagged =
+                          row.status === 'rejected_aspect' ||
+                          row.status === 'needs_recapture' ||
+                          (row.status === 'low_iou' && !row.acceptedAnyway) ||
+                          isZeroAccepted;
+                        const isOk =
+                          !isZeroAccepted &&
+                          (row.status === 'ok' ||
+                            (row.status === 'low_iou' && Boolean(row.acceptedAnyway)));
+
+                        return (
+                          <div
+                            key={row.id}
+                            className={`ai-import-row ${isFlagged ? 'flagged' : ''}`}
+                          >
+                            <div className="ai-import-row-main">
+                              <img
+                                src={activeThumbUrl}
+                                alt={row.fileName}
+                                className="ai-import-thumb"
+                              />
+                              <div className="ai-import-meta">
+                                <span
+                                  className="text-[11px] font-medium truncate"
+                                  title={row.fileName}
+                                >
+                                  {row.fileName}
+                                </span>
+                                <span
+                                  className={`ai-status-chip mono ${
+                                    isOk ? 'ok' : isFlagged ? 'err' : ''
+                                  }`}
+                                >
+                                  {isZeroAccepted && viewDiag?.zeroAcceptedReason}
+                                  {!isZeroAccepted &&
+                                    row.status === 'rejected_aspect' &&
+                                    row.errorMessage}
+                                  {!isZeroAccepted &&
+                                    row.status === 'needs_recapture' &&
+                                    're-capture needed'}
+                                  {!isZeroAccepted &&
+                                    row.status === 'unassigned' &&
+                                    'Assign view'}
+                                  {!isZeroAccepted &&
+                                    row.status === 'low_iou' &&
+                                    !row.acceptedAnyway &&
+                                    `ALIGNED IoU ${(row.iou ?? 0).toFixed(3)} (<0.95) • ${row.scaleFactor?.toFixed(2)}×`}
+                                  {!isZeroAccepted &&
+                                    row.status === 'low_iou' &&
+                                    row.acceptedAnyway &&
+                                    `Accepted ALIGNED IoU ${(row.iou ?? 0).toFixed(3)} • ${row.scaleFactor?.toFixed(2)}×`}
+                                  {!isZeroAccepted &&
+                                    row.status === 'ok' &&
+                                    `OK • ALIGNED IoU ${(row.iou ?? 0).toFixed(3)} • ${row.scaleFactor?.toFixed(2)}×`}
+                                </span>
+                                {viewDiag && (
+                                  <span className="mono text-[9.5px] text-slate-400">
+                                    Read: {viewDiag.readPixels.toLocaleString()} • Bg:{' '}
+                                    {viewDiag.skippedBackground.toLocaleString()} • Edge:{' '}
+                                    {viewDiag.skippedSilhouetteEdge.toLocaleString()} •
+                                    Accepted: {viewDiag.acceptedPixels.toLocaleString()}
+                                  </span>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                className="ai-remove-btn"
+                                title="Remove imported image"
+                                aria-label="Remove imported image"
+                                onClick={() => handleRemoveImportedRow(row.id)}
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+
+                            <div className="ai-import-row-controls">
+                              <select
+                                className="cad-select text-[10.5px]"
+                                value={row.assignedView ?? ''}
+                                aria-label={`Assign view for ${row.fileName}`}
+                                onChange={(e) =>
+                                  handleAssignImportedView(
+                                    row.id,
+                                    (e.target.value || null) as AiAssistViewName | null
+                                  )
+                                }
+                              >
+                                <option value="">Assign view...</option>
+                                {AI_ASSIST_VIEWS.map((v) => (
+                                  <option key={v} value={v}>
+                                    {v}
+                                  </option>
+                                ))}
+                              </select>
+
+                              {row.status === 'low_iou' && (
+                                <>
+                                  {(['original', 'imported', 'difference'] as const).map(
+                                    (m) => (
+                                      <button
+                                        key={m}
+                                        type="button"
+                                        className={`mini-btn ${row.previewMode === m ? 'accent' : ''}`}
+                                        onClick={() =>
+                                          handleChangeImportedPreviewMode(row.id, m)
+                                        }
+                                      >
+                                        {m === 'original'
+                                          ? 'Original'
+                                          : m === 'imported'
+                                            ? 'Imported'
+                                            : 'Difference'}
+                                      </button>
+                                    )
+                                  )}
+                                  {!row.acceptedAnyway && (
+                                    <button
+                                      type="button"
+                                      className="mini-btn warn"
+                                      onClick={() => handleAcceptFlaggedIoU(row.id)}
+                                    >
+                                      Accept anyway
+                                    </button>
+                                  )}
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {aiProjectionData && (
+                    <>
+                      <div className="ai-action-row">
+                        <div className="segmented flex-1">
+                          <button
+                            type="button"
+                            className={`seg-btn ${aiPreviewMode === 'raw' ? 'active' : ''}`}
+                            onClick={() => setAiPreviewMode('raw')}
+                          >
+                            Raw
+                          </button>
+                          <button
+                            type="button"
+                            className={`seg-btn ${aiPreviewMode === 'filled' ? 'active' : ''}`}
+                            onClick={() => setAiPreviewMode('filled')}
+                          >
+                            Filled
+                          </button>
+                          <button
+                            type="button"
+                            className={`seg-btn ${aiPreviewMode === 'toolheads' ? 'active' : ''}`}
+                            onClick={() => setAiPreviewMode('toolheads')}
+                          >
+                            T0–T3
+                          </button>
+                        </div>
+                        <label
+                          className={`ai-view-pill ${
+                            aiPreFillUnassignedCount === 0
+                              ? 'disabled'
+                              : aiShowUnassigned
+                                ? 'active'
+                                : ''
+                          }`}
+                          title={
+                            aiPreFillUnassignedCount === 0
+                              ? 'All triangles received at least one back-projection sample'
+                              : 'Paint pre-fill zero-sample triangles bright magenta in the 3D viewport'
+                          }
+                        >
+                          <input
+                            type="checkbox"
+                            disabled={aiPreFillUnassignedCount === 0}
+                            checked={aiPreFillUnassignedCount > 0 && aiShowUnassigned}
+                            onChange={(e) => setAiShowUnassigned(e.target.checked)}
+                          />
+                          <span>
+                            {aiPreFillUnassignedCount === 0
+                              ? '0 unassigned'
+                              : 'Show unassigned'}
+                          </span>
+                        </label>
+                      </div>
+
+                      <div className="ai-preview-counts mono">
+                        <span>
+                          Assigned: {aiProjectionData.assignedCount.toLocaleString()} (
+                          {aiProjectionData.assignedPercent.toFixed(1)}%) •{' '}
+                          {aiProjectionData.totalAcceptedPixels.toLocaleString()} accepted px
+                        </span>
+                        <span>
+                          Zero-sample before fill:{' '}
+                          {aiProjectionData.preFillUnassignedCount.toLocaleString()} (
+                          {aiProjectionData.preFillUnassignedPercent.toFixed(1)}%)
+                        </span>
+                        <span>
+                          Filled: {aiProjectionData.filledCount.toLocaleString()} (
+                          {aiProjectionData.filledPercent.toFixed(1)}%)
+                        </span>
+                        <span>
+                          Still unassigned after fill:{' '}
+                          {aiProjectionData.stillUnassignedCount.toLocaleString()} (
+                          {aiProjectionData.stillUnassignedPercent.toFixed(1)}% •{' '}
+                          {aiProjectionData.unassignedAreaPercent.toFixed(1)}% area)
+                        </span>
+                        {aiProjectionData.perViewAssignedCounts.length > 0 && (
+                          <span>
+                            Per-view assigned:{' '}
+                            {aiProjectionData.perViewAssignedCounts
+                              .map((v) => `${v.viewLabel}: ${v.count.toLocaleString()}`)
+                              .join(' • ')}
+                          </span>
+                        )}
+                        <span>
+                          Shadow-rejected (step 7):{' '}
+                          {aiProjectionData.shadowRejectedCount.toLocaleString()}
+                          {aiProjectionData.lowConfidenceCount > 0
+                            ? ` (${aiProjectionData.lowConfidenceCount.toLocaleString()} low-conf filled)`
+                            : ''}
+                        </span>
+                        <span>
+                          Shadow pairs merged (step 8):{' '}
+                          {(aiReduction?.shadowMergedCount ?? 0).toLocaleString()}
+                        </span>
+                        {aiAssignment && (
+                          <span className="text-cyan-300 font-semibold">
+                            Toolheads in use: {aiAssignment.toolheadsInUseCount} / 4
+                          </span>
+                        )}
+                        {projectionFrozen && (
+                          <span className="text-emerald-300 font-semibold">
+                            Projection: applied
+                          </span>
+                        )}
+                      </div>
+
+                      {(aiAssignment && aiAssignment.rows.length > 0) || aiReduceProgress ? (
+                        <>
+                          <div className="setting-label">
+                            <span>Reduced Clusters (Click row to highlight)</span>
+                            <div className="flex items-center gap-1.5">
+                              <label
+                                className="inline-flex items-center gap-1 text-[10px] text-slate-300 mono"
+                                title="Max-channel distance THRESHOLD for palette discovery & close-pair merging (default 18)"
+                              >
+                                <span>THRESHOLD</span>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={64}
+                                  value={aiClusterThreshold}
+                                  disabled={aiReduceProgress !== null}
+                                  onChange={(e) => {
+                                    const val = Math.max(
+                                      1,
+                                      Math.min(64, Number(e.target.value) || DEFAULT_CLUSTER_THRESHOLD)
+                                    );
+                                    setAiClusterThreshold(val);
+                                    aiClusterThresholdRef.current = val;
+                                    if (!projectionFrozenRef.current && aiProjectionData) {
+                                      applyColorReductionRun(aiProjectionData, false);
+                                    } else {
+                                      pushColoursToMesh();
+                                    }
+                                  }}
+                                  className="slot-hex-input mono w-11 text-center"
+                                  aria-label="Palette distance threshold"
+                                />
+                              </label>
+                              <button
+                                type="button"
+                                className="mini-btn"
+                                disabled={aiReduceProgress !== null}
+                                onClick={handleReclusterAiColors}
+                                title="Un-freeze projection, restore capture transform, discard manual edits, and re-run projection & clustering"
+                              >
+                                {aiReduceProgress ? 'Clustering...' : 'Re-cluster'}
+                              </button>
+                              <button
+                                type="button"
+                                className={`mini-btn ${projectionFrozen ? 'accent' : ''}`}
+                                disabled={!aiProjectionData || aiReduceProgress !== null || projectionFrozen}
+                                aria-pressed={projectionFrozen}
+                                onClick={handleApplyAiProjection}
+                                title={
+                                  projectionFrozen
+                                    ? 'Projection is applied and frozen per triangle — transforms will turn painted colours without re-projecting'
+                                    : 'Freeze current per-triangle projection colours so model transforms turn the painted result'
+                                }
+                              >
+                                {projectionFrozen ? 'Applied' : 'Apply'}
+                              </button>
+                            </div>
+                          </div>
+                          {aiReduction && (
+                            <div className="mono text-[10px] text-slate-400">
+                              Palette minDist: {aiReduction.minDist} • Snap radius:{' '}
+                              {aiReduction.snapRadius.toFixed(1)} (≤ minDist / 2)
+                            </div>
+                          )}
+
+                          {aiReduceProgress && (
+                            <div className="ai-recluster-progress">
+                              <div className="ai-recluster-progress-head mono">
+                                <span>
+                                  Restart {aiReduceProgress.restart}/{aiReduceProgress.totalRestarts}{' '}
+                                  • Iter {aiReduceProgress.iteration} ({aiReduceProgress.percent}%)
+                                </span>
+                                <button
+                                  type="button"
+                                  className="mini-btn warn"
+                                  onClick={handleCancelAiRecluster}
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                              <div className="ai-recluster-bar-track">
+                                <div
+                                  className="ai-recluster-bar-fill"
+                                  style={{ width: `${aiReduceProgress.percent}%` }}
+                                />
+                              </div>
+                            </div>
+                          )}
+
+                          {aiAssignment && aiAssignment.rows.length > 0 && (
+                            <div className="ai-cluster-table">
+                            <div className="ai-cluster-head mono">
+                              <span>Cluster</span>
+                              <span>Toolhead</span>
+                              <span>Area</span>
+                              <span>ΔE</span>
+                              <span>Pin</span>
+                            </div>
+                            {aiAssignment.rows.map((cr) => {
+                              const thNorm = normalizePaletteHex(cr.toolheadHex);
+                              const thSwatch = /^#[0-9A-F]{6}$/.test(thNorm)
+                                ? thNorm
+                                : '#FFFFFF';
+                              const isHl = aiHighlightedCluster === cr.clusterIndex;
+                              return (
+                                <div
+                                  key={cr.clusterIndex}
+                                  className={`ai-cluster-row mono ${isHl ? 'highlighted' : ''}`}
+                                  onClick={() =>
+                                    setAiHighlightedCluster((prev) =>
+                                      prev === cr.clusterIndex ? null : cr.clusterIndex
+                                    )
+                                  }
+                                  title={
+                                    isHl
+                                      ? 'Click to clear highlight'
+                                      : `Highlight cluster ${cr.clusterHex} in 3D viewport`
+                                  }
+                                >
+                                  <div className="ai-cluster-cell-swatch">
+                                    <span
+                                      className="ai-cluster-dot"
+                                      style={{ backgroundColor: cr.clusterHex }}
+                                    />
+                                    <span className="truncate">{cr.clusterHex}</span>
+                                  </div>
+                                  <div
+                                    className="ai-cluster-th-cell"
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    <button
+                                      type="button"
+                                      className="ai-cluster-th-swatch"
+                                      style={{ backgroundColor: thSwatch }}
+                                      title={`Change T${cr.toolhead} color (${cr.toolheadHex})`}
+                                      aria-label={`Pick T${cr.toolhead} colour`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        const r = e.currentTarget.getBoundingClientRect();
+                                        setColorPickerState((prev) =>
+                                          prev?.kind === 'slot' && prev.slotId === cr.toolhead
+                                            ? null
+                                            : {
+                                                kind: 'slot',
+                                                slotId: cr.toolhead,
+                                                rect: {
+                                                  top: r.top,
+                                                  left: r.left,
+                                                  bottom: r.bottom,
+                                                  right: r.right,
+                                                },
+                                              }
+                                        );
+                                      }}
+                                    />
+                                    <select
+                                      className="cad-select text-[10px]"
+                                      value={cr.toolhead}
+                                      aria-label={`Toolhead for cluster ${cr.clusterHex}`}
+                                      onChange={(e) =>
+                                        handleAssignClusterToolhead(
+                                          cr.clusterIndex,
+                                          Number(e.target.value) as ToolheadId
+                                        )
+                                      }
+                                    >
+                                      {([0, 1, 2, 3] as ToolheadId[]).map((optTh) => (
+                                        <option key={optTh} value={optTh}>
+                                          T{optTh}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                  <span>{cr.areaPercent.toFixed(1)}%</span>
+                                  <span>{cr.deltaE.toFixed(1)}</span>
+                                  <button
+                                    type="button"
+                                    className={`ai-pin-btn ${cr.pinned ? 'pinned' : ''}`}
+                                    title={
+                                      cr.pinned
+                                        ? 'Pinned — click to unpin'
+                                        : 'Pin row to keep toolhead on re-cluster'
+                                    }
+                                    aria-label={`Pin cluster ${cr.clusterIndex}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleTogglePinCluster(cr.clusterIndex);
+                                    }}
+                                  >
+                                    {cr.pinned ? (
+                                      <Pin className="w-3 h-3" />
+                                    ) : (
+                                      <PinOff className="w-3 h-3" />
+                                    )}
+                                  </button>
+                                  {cr.mergeNote && (
+                                    <span className="ai-cluster-merge-note" title={cr.mergeNote}>
+                                      {cr.mergeNote}
+                                    </span>
+                                  )}
+                                </div>
+                              );
+                            })}
+                            </div>
+                          )}
+                        </>
+                      ) : null}
+
+                      <button
+                        type="button"
+                        className="mini-btn accent w-full inline-flex items-center justify-center gap-1.5"
+                        onClick={handleExportAiPreviewPngs}
+                        disabled={aiPreviewBusy || Object.keys(aiPreviewUrls).length === 0}
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Export PNG
+                      </button>
+
+                      <div className="ai-thumb-strip">
+                        {AI_ASSIST_VIEWS.map((viewName) => {
+                          const pUrl = aiPreviewUrls[viewName];
+                          if (!pUrl) return null;
+                          return (
+                            <div key={viewName} className="ai-thumb-card">
+                              <img
+                                src={pUrl}
+                                alt={`${viewName} preview`}
+                                className="ai-thumb-img"
+                              />
+                              <span className="ai-thumb-name mono">
+                                {viewName} ({aiPreviewMode}
+                                {aiPreviewBusy ? '…' : ''})
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {/* Live Performance Timings & Error Panel */}
+                <div className="ai-section">
+                  <div className="setting-label">
+                    <span>Frame Timings (16 ms budget)</span>
+                    {(perfMetrics.paintMs > 16 ||
+                      perfMetrics.uploadMs > 16 ||
+                      perfMetrics.renderMs > 16) && (
+                      <span className="text-[10px] font-semibold text-rose-400">
+                        &gt; 16 ms warning
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5 text-[11px] mono" data-testid="perf-timings">
+                    <div
+                      className={`px-2 py-1 rounded border ${
+                        perfMetrics.paintMs > 16
+                          ? 'border-rose-500/60 bg-rose-950/40 text-rose-300'
+                          : 'border-slate-700/70 bg-slate-900/50 text-slate-300'
+                      }`}
+                    >
+                      Paint: {perfMetrics.paintMs.toFixed(2)} ms
+                    </div>
+                    <div
+                      className={`px-2 py-1 rounded border ${
+                        perfMetrics.uploadMs > 16
+                          ? 'border-rose-500/60 bg-rose-950/40 text-rose-300'
+                          : 'border-slate-700/70 bg-slate-900/50 text-slate-300'
+                      }`}
+                    >
+                      Upload: {perfMetrics.uploadMs.toFixed(2)} ms
+                    </div>
+                    <div
+                      className={`px-2 py-1 rounded border ${
+                        perfMetrics.renderMs > 16
+                          ? 'border-rose-500/60 bg-rose-950/40 text-rose-300'
+                          : 'border-slate-700/70 bg-slate-900/50 text-slate-300'
+                      }`}
+                    >
+                      Render: {perfMetrics.renderMs.toFixed(2)} ms
+                    </div>
+                  </div>
+                </div>
+
+                {runtimeError && (
+                  <div
+                    role="status"
+                    data-testid="panel-runtime-error"
+                    className="p-2.5 rounded border border-rose-500/60 bg-rose-950/40 text-rose-200 text-[11px] space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2 font-semibold text-rose-300">
+                      <span>Error ({runtimeError.source})</span>
+                      <div className="flex items-center gap-1.5">
+                        {forceRawFallback && <span className="text-[10px]">Raw fallback active</span>}
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          onClick={clearRuntimeError}
+                          title="Dismiss error"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    </div>
+                    <div>{runtimeError.message}</div>
+                    {runtimeError.stack && (
+                      <pre className="text-[10px] leading-tight whitespace-pre-wrap break-all text-rose-300/80 max-h-28 overflow-auto">
+                        {runtimeError.stack}
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </section>
 
           {/* 3. MESH REPAIR & PRINTABILITY */}
@@ -3057,20 +6516,42 @@ export function App() {
         </aside>
       </div>
 
-      {colorPickerState && (
+      {colorPickerState && colorPickerState.kind === 'slot' && (
         <ColorPickerPopover
           color={toolheads[colorPickerState.slotId]?.color ?? '#06B6D4'}
           slotCode={toolheads[colorPickerState.slotId]?.code ?? 'T0'}
           anchorRect={colorPickerState.rect}
+          onLivePreview={(nextHex) =>
+            livePalettePreviewRef.current?.(colorPickerState.slotId, nextHex)
+          }
           onChange={(nextHex) => updateSlot(colorPickerState.slotId, { color: nextHex })}
-          onClose={() => setColorPickerState(null)}
+          onClose={() => {
+            livePalettePreviewRef.current?.(null);
+            setColorPickerState(null);
+          }}
         />
       )}
+
+      {colorPickerState && colorPickerState.kind === 'palette' && (() => {
+        const palRow = aiPalette.find((p) => p.id === colorPickerState.paletteId);
+        if (!palRow) return null;
+        return (
+          <ColorPickerPopover
+            color={normalizePaletteHex(palRow.hex)}
+            slotCode={palRow.partName.trim() || 'Colour'}
+            anchorRect={colorPickerState.rect}
+            onChange={(nextHex) =>
+              handleUpdateAiPaletteRow(palRow.id, 'hex', normalizePaletteHex(nextHex))
+            }
+            onClose={() => setColorPickerState(null)}
+          />
+        );
+      })()}
 
       {exportOpen && (
         <ExportModal
           isOpen={exportOpen}
-          meshData={meshData}
+          meshData={effectiveExportMesh}
           stats={stats}
           toolheads={toolheads}
           importedPrintSettings={importedPrintSettings}
