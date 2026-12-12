@@ -74,6 +74,7 @@ import {
 import {
   AI_ASSIST_DEFAULT_PALETTE,
   AI_ASSIST_DEFAULT_VIEWS,
+  AI_ASSIST_PROMPT_STYLES,
   AI_ASSIST_STYLE_INSTRUCTIONS,
   buildAiAssistPrompt,
   computeAiAssistCoverage,
@@ -3105,6 +3106,18 @@ describe('Smart Fill By Angle Cursor Area Selection', () => {
     expect(pastelPrompt).toContain(AI_ASSIST_STYLE_INSTRUCTIONS.Pastel);
     expect(pastelPrompt).not.toBe(realisticPrompt);
 
+    expect(AI_ASSIST_PROMPT_STYLES).toEqual(['Realistic', 'Cartoon', 'Bold', 'Pastel', 'Anime']);
+    const animePrompt = buildAiAssistPrompt(AI_ASSIST_DEFAULT_VIEWS, [], 'Anime');
+    expect(animePrompt).toContain(
+      'Use an anime cel-shaded palette: flat saturated hues, crisp hard edges, no gradients, no airbrushing, no soft shading.'
+    );
+    for (const styleOpt of AI_ASSIST_PROMPT_STYLES) {
+      const p = buildAiAssistPrompt(AI_ASSIST_DEFAULT_VIEWS, [], styleOpt);
+      expect(p.replace(AI_ASSIST_STYLE_INSTRUCTIONS[styleOpt], '__STYLE__')).toBe(
+        realisticPrompt.replace(AI_ASSIST_STYLE_INSTRUCTIONS.Realistic, '__STYLE__')
+      );
+    }
+
     const addedColourPrompt = buildAiAssistPrompt(
       AI_ASSIST_DEFAULT_VIEWS,
       [
@@ -4471,5 +4484,25 @@ describe('Smart Fill By Angle Cursor Area Selection', () => {
       singleCandProj.rawColors[1],
       singleCandProj.rawColors[2],
     ]).toEqual([200, 40, 20]);
+  });
+
+  it('buildViewportGeometry and computeMeshStats fall back to faceToolheads when triangleSlot holds -1', () => {
+    const mesh = {
+      name: 'fallback-check',
+      positions: new Float32Array([
+        0, 0, 0, 10, 0, 0, 0, 10, 0,
+        0, 0, 5, 10, 0, 5, 0, 10, 5,
+      ]),
+      faceToolheads: new Uint8Array([2, 3]),
+      triangleSlot: new Int8Array([-1, 1]),
+    };
+
+    const geo = buildViewportGeometry(mesh);
+    const thAttr = geo.getAttribute('aToolhead') as THREE.BufferAttribute;
+    expect(Array.from(thAttr.array as Float32Array)).toEqual([2, 2, 2, 1, 1, 1]);
+
+    const st = computeMeshStats(mesh);
+    expect(st.toolheadTriangles).toEqual([0, 1, 1, 0]);
+    geo.dispose();
   });
 });

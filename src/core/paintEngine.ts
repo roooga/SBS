@@ -1228,7 +1228,12 @@ function sliceMeshAtAxisPlanes(
 
   mesh.positions = new Float32Array(outPos);
   mesh.faceToolheads = new Uint8Array(outTh);
-  if (hasSlots) mesh.triangleSlot = new Uint8Array(outSlots);
+  if (hasSlots) {
+    mesh.triangleSlot =
+      mesh.triangleSlot instanceof Int8Array
+        ? new Int8Array(outSlots)
+        : new Uint8Array(outSlots);
+  }
   if (hasManual) mesh.triangleManual = new Uint8Array(outManual);
   if (hasOrig) mesh.originalToolheads = new Uint8Array(outOrig);
   if (hasParts) mesh.faceParts = new Uint32Array(outParts);
@@ -1338,6 +1343,8 @@ export function applyHeightRangePaint(
   );
 }
 
+let nextRangeBandUid = 1;
+
 export function generateDefaultRangeBands(
   minVal: number,
   maxVal: number,
@@ -1348,7 +1355,7 @@ export function generateDefaultRangeBands(
   const bands: RangeBand[] = [];
   for (let i = 0; i < bandCount; i++) {
     bands.push({
-      id: `band-${i}-${Date.now()}`,
+      id: `band-${i}-${nextRangeBandUid++}`,
       min: Number((minVal + i * step).toFixed(2)),
       max: Number((minVal + (i + 1) * step).toFixed(2)),
       toolhead: (i % 4) as ToolheadId,

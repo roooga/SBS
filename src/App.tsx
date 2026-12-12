@@ -248,6 +248,78 @@ const HexSyncInput: React.FC<HexSyncInputProps> = ({
   );
 };
 
+interface RangeNumberInputProps {
+  value: number;
+  step?: number;
+  className?: string;
+  ariaLabel?: string;
+  onCommitNumber: (val: number) => void;
+}
+
+const RangeNumberInput: React.FC<RangeNumberInputProps> = ({
+  value,
+  step = 0.5,
+  className,
+  ariaLabel,
+  onCommitNumber,
+}) => {
+  const [draft, setDraft] = useState(() => String(value));
+  const focusedRef = useRef(false);
+
+  useEffect(() => {
+    if (!focusedRef.current) {
+      setDraft(String(value));
+    }
+  }, [value]);
+
+  return (
+    <input
+      type="number"
+      step={step}
+      className={className}
+      aria-label={ariaLabel}
+      value={draft}
+      onFocus={() => {
+        focusedRef.current = true;
+      }}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setDraft(raw);
+        const trimmed = raw.trim();
+        if (trimmed === '' || raw === '-' || trimmed === '-' || trimmed === '.' || trimmed === '-.') {
+          return;
+        }
+        const parsed = Number(trimmed);
+        if (Number.isFinite(parsed)) {
+          onCommitNumber(parsed);
+        }
+      }}
+      onBlur={() => {
+        focusedRef.current = false;
+        const trimmed = draft.trim();
+        const parsed = Number(trimmed);
+        if (trimmed !== '' && Number.isFinite(parsed)) {
+          setDraft(String(parsed));
+          onCommitNumber(parsed);
+        } else {
+          setDraft(String(value));
+        }
+      }}
+    />
+  );
+};
+
+function createRangeBandsByAxis(
+  boundsMin: readonly [number, number, number],
+  boundsMax: readonly [number, number, number]
+): Record<RangeAxis, RangeBand[]> {
+  return {
+    x: generateDefaultRangeBands(boundsMin[0], boundsMax[0], 4),
+    y: generateDefaultRangeBands(boundsMin[1], boundsMax[1], 4),
+    z: generateDefaultRangeBands(boundsMin[2], boundsMax[2], 4),
+  };
+}
+
 interface ViewportErrorBoundaryProps {
   loopBroken: boolean;
   onError: (err: ViewportRuntimeError) => void;
@@ -524,16 +596,49 @@ export function App() {
   const [fillAngleThreshold, setFillAngleThreshold] = useState(35);
   const [fillMatchColor, setFillMatchColor] = useState(false);
 
-  // Range Paint Bands (X, Y, Z)
+  // Range Paint Bands (preserved independently per X / Y / Z axis)
   const [rangeAxis, setRangeAxis] = useState<RangeAxis>('z');
-  const [rangeBands, setRangeBands] = useState<RangeBand[]>(() =>
-    generateDefaultRangeBands(0, 21, 4)
-  );
+  const [rangeBandsByAxis, setRangeBandsByAxis] = useState<Record<RangeAxis, RangeBand[]>>(() => {
+    const initMesh = initialSampleRef.current ?? createGeometricBadgeSample();
+    const initStats = computeMeshStats(initMesh);
+    return createRangeBandsByAxis(initStats.boundsMin, initStats.boundsMax);
+  });
   const [pickRangeTarget, setPickRangeTarget] = useState<{
     bandIndex: number;
     field: 'min' | 'max';
   } | null>(null);
-  const [rangeDimensions, setRangeDimensions] = useState<RangeDimensionOverlay[]>([]);
+  const [rangeDimensionsByAxis, setRangeDimensionsByAxis] = useState<
+    Record<RangeAxis, RangeDimensionOverlay[]>
+  >({ x: [], y: [], z: [] });
+
+  const rangeBands = rangeBandsByAxis[rangeAxis];
+  const rangeDimensions = rangeDimensionsByAxis[rangeAxis];
+
+  const setRangeBands = useCallback(
+    (updater: RangeBand[] | ((prev: RangeBand[]) => RangeBand[])) => {
+      setRangeBandsByAxis((prev) => {
+        const cur = prev[rangeAxis];
+        const next = typeof updater === 'function' ? updater(cur) : updater;
+        return { ...prev, [rangeAxis]: next };
+      });
+    },
+    [rangeAxis]
+  );
+
+  const setRangeDimensions = useCallback(
+    (
+      updater:
+        | RangeDimensionOverlay[]
+        | ((prev: RangeDimensionOverlay[]) => RangeDimensionOverlay[])
+    ) => {
+      setRangeDimensionsByAxis((prev) => {
+        const cur = prev[rangeAxis];
+        const next = typeof updater === 'function' ? updater(cur) : updater;
+        return { ...prev, [rangeAxis]: next };
+      });
+    },
+    [rangeAxis]
+  );
 
   // Texture Paint State
   const [texturePatternId, setTexturePatternId] = useState<string>('croc-scutes');
@@ -1120,6 +1225,8 @@ export function App() {
       setAiShowUnassigned(false);
       setAiClusterThreshold(DEFAULT_CLUSTER_THRESHOLD);
       aiLastViewInputsRef.current = [];
+      setPickRangeTarget(null);
+      setRangeDimensionsByAxis({ x: [], y: [], z: [] });
       setColorPickerState(null);
 
       // 12. Workers: terminate/reset clustering worker
@@ -1538,15 +1645,13 @@ export function App() {
       setEditingModelId(null);
       setPickModelMode(false);
       setPickRangeTarget(null);
-      setRangeDimensions([]);
+      setRangeDimensionsByAxis({ x: [], y: [], z: [] });
 
       const st = computeMeshStats(imported);
       const detected = extractPlateModels(imported);
       const multiModelNote =
         detected.models.length > 1 ? ` • ${detected.models.length} models on plate` : '';
-      setRangeBands(
-        generateDefaultRangeBands(st.boundsMin[rangeAxisIdx], st.boundsMax[rangeAxisIdx], 4)
-      );
+      setRangeBandsByAxis(createRangeBandsByAxis(st.boundsMin, st.boundsMax));
       const plateNote =
         nextPlates.length > 1 ? ` • ${nextPlates.length} plates detected` : '';
       const cleanImported = stripSlotArraysFromMesh(withOriginalColors(imported));
@@ -1594,11 +1699,9 @@ export function App() {
     setEditingModelId(null);
     setPickModelMode(false);
     setPickRangeTarget(null);
-    setRangeDimensions([]);
+    setRangeDimensionsByAxis({ x: [], y: [], z: [] });
     const st = computeMeshStats(sample);
-    setRangeBands(
-      generateDefaultRangeBands(st.boundsMin[rangeAxisIdx], st.boundsMax[rangeAxisIdx], 4)
-    );
+    setRangeBandsByAxis(createRangeBandsByAxis(st.boundsMin, st.boundsMax));
     setMeshData(stripSlotArraysFromMesh(withOriginalColors(sample)));
     setSlotRevision((r) => r + 1);
     showToast(`Loaded example model (${st.triangleCount.toLocaleString()} tris)`);
@@ -1619,11 +1722,9 @@ export function App() {
     setSelectedModelIds([]);
     setPickModelMode(false);
     setPickRangeTarget(null);
-    setRangeDimensions([]);
+    setRangeDimensionsByAxis({ x: [], y: [], z: [] });
     const st = computeMeshStats(targetPlate.mesh);
-    setRangeBands(
-      generateDefaultRangeBands(st.boundsMin[rangeAxisIdx], st.boundsMax[rangeAxisIdx], 4)
-    );
+    setRangeBandsByAxis(createRangeBandsByAxis(st.boundsMin, st.boundsMax));
     commitState(
       withOriginalColors(cloneMeshData(targetPlate.mesh)),
       `Previewing ${targetPlate.name} (${st.triangleCount.toLocaleString()} tris)`
@@ -1773,13 +1874,10 @@ export function App() {
     [pickRangeTarget, rangeBands, rangeAxis, showToast]
   );
 
-  // Range Paint (X, Y, Z)
+  // Range Paint (X, Y, Z) — switching axis preserves custom bands & overlays per axis
   const handleSelectRangeAxis = (nextAxis: RangeAxis) => {
     setRangeAxis(nextAxis);
     setPickRangeTarget(null);
-    setRangeDimensions([]);
-    const idx = nextAxis === 'x' ? 0 : nextAxis === 'y' ? 1 : 2;
-    setRangeBands(generateDefaultRangeBands(activeBoundsMin[idx], activeBoundsMax[idx], 4));
   };
 
   const buildEffectiveMeshSnapshot = (): EditableMeshData => {
@@ -1899,11 +1997,15 @@ export function App() {
   };
 
   const handleApplyRangePaint = () => {
+    const axisLabel = rangeAxis.toUpperCase();
+    if (rangeBands.length === 0) {
+      showToast(`Add at least one ${axisLabel} range band before applying`);
+      return;
+    }
     const working = cloneMeshData(buildEffectiveMeshSnapshot());
     const changed = applyAxisRangePaint(working, rangeBands, rangeAxis, selectedModelMask);
-    const axisLabel = rangeAxis.toUpperCase();
     const scopeSuffix = selectedModelsLabel ? ` on ${selectedModelsLabel}` : '';
-    // Remove all drawn dimensions on the model once user applies Range Paint
+    // Remove drawn dimensions for the applied axis once user applies Range Paint
     setRangeDimensions([]);
     setPickRangeTarget(null);
     if (!changed) {
@@ -1917,6 +2019,27 @@ export function App() {
       applyToolResultViaMarkTriangles(working.triangleSlot, working.triangleManual ?? null, label)
     ) {
       return;
+    }
+    if (projectionFrozenRef.current && working.triangleSlot) {
+      const nextTriCount = Math.floor(working.positions.length / 9);
+      const nextFrozen = new Uint8Array(nextTriCount * 3);
+      const nextFrozenHas = new Uint8Array(nextTriCount);
+      const slotBytes = sharedToolheadHexes.map((h) => parseHexBytes(h));
+      for (let t = 0; t < nextTriCount; t++) {
+        const s = working.triangleSlot[t];
+        const slotIdx = s >= 0 && s <= 3 ? s : working.faceToolheads[t] ?? 0;
+        const rgb = slotBytes[slotIdx] ?? slotBytes[0];
+        if (rgb) {
+          const fo = t * 3;
+          nextFrozen[fo] = rgb[0];
+          nextFrozen[fo + 1] = rgb[1];
+          nextFrozen[fo + 2] = rgb[2];
+          nextFrozenHas[t] = 1;
+        }
+      }
+      frozenTriColorsRef.current = nextFrozen;
+      frozenTriHasColorRef.current = nextFrozenHas;
+      setFrozenColorRevision((r) => r + 1);
     }
     commitState(working, label);
   };
@@ -4577,7 +4700,7 @@ export function App() {
                       setRangeBands((prev) => [
                         ...prev,
                         {
-                          id: `band-${Date.now()}`,
+                          id: `band-${rangeAxis}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
                           min: Number(activeBoundsMin[rangeAxisIdx].toFixed(1)),
                           max: Number(activeBoundsMax[rangeAxisIdx].toFixed(1)),
                           toolhead: activeToolhead,
@@ -4598,13 +4721,12 @@ export function App() {
                     return (
                       <div key={band.id} className="band-row">
                         <div className={`band-field ${isPickingMin ? 'picking' : ''}`}>
-                          <input
-                            type="number"
+                          <RangeNumberInput
                             step={0.5}
                             className="band-num-inline"
+                            ariaLabel={`Band ${idx + 1} Start (${rangeAxis.toUpperCase()})`}
                             value={band.min}
-                            onChange={(e) => {
-                              const v = Number(e.target.value);
+                            onCommitNumber={(v) => {
                               setRangeBands((prev) =>
                                 prev.map((b, i) => (i === idx ? { ...b, min: v } : b))
                               );
@@ -4639,13 +4761,12 @@ export function App() {
                         </div>
                         <span className="text-slate-500">–</span>
                         <div className={`band-field ${isPickingMax ? 'picking' : ''}`}>
-                          <input
-                            type="number"
+                          <RangeNumberInput
                             step={0.5}
                             className="band-num-inline"
+                            ariaLabel={`Band ${idx + 1} End (${rangeAxis.toUpperCase()})`}
                             value={band.max}
-                            onChange={(e) => {
-                              const v = Number(e.target.value);
+                            onCommitNumber={(v) => {
                               setRangeBands((prev) =>
                                 prev.map((b, i) => (i === idx ? { ...b, max: v } : b))
                               );

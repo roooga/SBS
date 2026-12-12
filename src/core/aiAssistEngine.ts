@@ -29,13 +29,14 @@ export interface AiAssistPaletteColor {
   hex: string;
 }
 
-export type AiAssistPromptStyle = 'Realistic' | 'Cartoon' | 'Bold' | 'Pastel';
+export type AiAssistPromptStyle = 'Realistic' | 'Cartoon' | 'Bold' | 'Pastel' | 'Anime';
 
 export const AI_ASSIST_PROMPT_STYLES: readonly AiAssistPromptStyle[] = [
   'Realistic',
   'Cartoon',
   'Bold',
   'Pastel',
+  'Anime',
 ];
 
 export const AI_ASSIST_STYLE_INSTRUCTIONS: Record<AiAssistPromptStyle, string> = {
@@ -47,6 +48,8 @@ export const AI_ASSIST_STYLE_INSTRUCTIONS: Record<AiAssistPromptStyle, string> =
     'Use strong, highly saturated, high-contrast colours. Every colour must be clearly different from the others.',
   Pastel:
     'Use soft, light pastel colours with low saturation and high brightness. Every colour must still be clearly different from the others.',
+  Anime:
+    'Use an anime cel-shaded palette: flat saturated hues, crisp hard edges, no gradients, no airbrushing, no soft shading.',
 };
 
 export const AI_ASSIST_DEFAULT_PALETTE: readonly AiAssistPaletteColor[] = [];
@@ -489,6 +492,8 @@ export async function captureAiAssistViewsOffscreen(
   colorMat.uniforms.uShowZContours.value = 0;
   colorMat.uniforms.uBrushActive.value = 0;
   colorMat.uniforms.uUseCustomTriColor.value = 0;
+  // Always capture in clean neutral clay/white so dark T0-T3 filament colours never crush shading detail
+  colorMat.uniforms.uForceRaw.value = 1;
   // Disable all non-(N·L) shader terms during capture so delighting matches mathematically
   colorMat.uniforms.uSpecularStrength.value = 0;
   colorMat.uniforms.uAoStrength.value = 0;

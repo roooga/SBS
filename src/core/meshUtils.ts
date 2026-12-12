@@ -29,6 +29,19 @@ export function cloneMeshData(mesh: EditableMeshData): EditableMeshData {
 }
 
 /**
+ * Resolves a triangle's active toolhead index (`0..3`), falling back to `faceToolheads[t]`
+ * whenever `triangleSlot` is absent or holds an unassigned `-1` sentinel.
+ */
+function resolveTriangleToolhead(
+  slotSrc: Int8Array | Uint8Array | null,
+  faceToolheads: Uint8Array,
+  t: number
+): number {
+  const raw = slotSrc ? slotSrc[t] : -1;
+  return raw >= 0 && raw <= 3 ? raw : (faceToolheads[t] ?? 0);
+}
+
+/**
  * Checks whether `triangleSlot` matches the mesh triangle count without throwing.
  * Returns `{ valid: false, error }` on mismatch so callers can log once and fall back to Raw mode.
  */
@@ -499,13 +512,10 @@ export function computeMeshStats(
   const toolheadTriangles: [number, number, number, number] = [0, 0, 0, 0];
   let overhangTriangles = 0;
   const sinThreshold = Math.sin((overhangDeg * Math.PI) / 180);
+  const slotSrc = mesh.triangleSlot && mesh.triangleSlot.length === triCount ? mesh.triangleSlot : null;
 
   for (let t = 0; t < triCount; t++) {
-    const slotSrc =
-      mesh.triangleSlot && mesh.triangleSlot.length === triCount
-        ? mesh.triangleSlot
-        : mesh.faceToolheads;
-    const th = slotSrc[t] ?? 0;
+    const th = resolveTriangleToolhead(slotSrc, mesh.faceToolheads, t);
     if (th >= 0 && th <= 3) toolheadTriangles[th]++;
 
     const nz = normals[t * 3 + 2];
@@ -1931,6 +1941,7 @@ export function buildViewportGeometry(
     if (positions[i] < minZ) minZ = positions[i];
   }
   const sinThreshold = Math.sin((overhangDeg * Math.PI) / 180);
+  const slotSrc = mesh.triangleSlot && mesh.triangleSlot.length === triCount ? mesh.triangleSlot : null;
 
   for (let t = 0; t < triCount; t++) {
     const nx = faceNormals[t * 3];
@@ -1944,11 +1955,7 @@ export function buildViewportGeometry(
       overhangStrength = Math.min(1, (-nz - sinThreshold) / Math.max(0.05, 1 - sinThreshold));
     }
 
-    const slotSrc =
-      mesh.triangleSlot && mesh.triangleSlot.length === triCount
-        ? mesh.triangleSlot
-        : mesh.faceToolheads;
-    const th = slotSrc[t] ?? 0;
+    const th = resolveTriangleToolhead(slotSrc, mesh.faceToolheads, t);
 
     for (let k = 0; k < 3; k++) {
       const vo = t * 9 + k * 3;
