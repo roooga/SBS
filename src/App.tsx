@@ -6275,7 +6275,7 @@ export function App() {
                             <div className="flex items-center gap-1.5">
                               <label
                                 className="inline-flex items-center gap-1 text-[10px] text-slate-300 mono"
-                                title="Max-channel distance THRESHOLD for palette discovery & close-pair merging (default 18)"
+                                title="Max-channel distance THRESHOLD for palette discovery & close-pair merging (default 10)"
                               >
                                 <span>THRESHOLD</span>
                                 <input

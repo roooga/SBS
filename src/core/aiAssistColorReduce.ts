@@ -25,7 +25,7 @@ export {
 export type { PaletteRgb };
 
 export const MAX_TOOLHEAD_CLUSTERS = 4;
-export const DEFAULT_CLUSTER_THRESHOLD = 18;
+export const DEFAULT_CLUSTER_THRESHOLD = 10;
 export const KMEANS_RESTARTS = 1;
 export const KMEANS_MAX_ITERS = 1;
 
