@@ -614,6 +614,10 @@ export interface AiAssistTriangleProjectionData {
   rawColors: Float32Array;
   /** Binary flag (1 = assigned by single winning view, 0 = unassigned) */
   rawAssigned: Uint8Array;
+  /** Winning view index into `viewLabels` for direct samples (-1 if unassigned). */
+  rawSourceViewIdx?: Int16Array;
+  /** Prepared view labels ordered identically to indices stored in `rawSourceViewIdx`. */
+  viewLabels?: string[];
   /** Binary flag (always 0 in single-view path, kept for UI/API shape) */
   lowConfidenceMask: Uint8Array;
   /** RGB [0..255] per triangle (identical to rawColors for assigned triangles; no neighbour copy) */
@@ -1148,17 +1152,36 @@ function srgbToOklab(r255: number, g255: number, b255: number): [number, number,
   ];
 }
 
-function erodeBinaryMask2Px(src: Uint32Array, width: number, height: number): Uint8Array {
+function erodeBinaryMask2Px(
+  idBuffer: Uint32Array,
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  backgroundRgb: readonly [number, number, number],
+  maxTriId: number
+): Uint8Array {
   const len = width * height;
+  const fg = new Uint8Array(len);
   const tempHoriz = new Uint8Array(len);
   const out = new Uint8Array(len);
   if (width < 5 || height < 5) return out;
+
+  // Require pixel to be inside both the 3D ID mask and the imported non-background foreground
+  // so anti-aliased #808080 background halos inside a slightly shifted silhouette are trimmed.
+  for (let p = 0; p < len; p++) {
+    const id = idBuffer[p];
+    if (id === 0 || id > maxTriId) continue;
+    const o = p * 4;
+    if (!isBackgroundRgb(rgba[o], rgba[o + 1], rgba[o + 2], backgroundRgb)) {
+      fg[p] = 1;
+    }
+  }
 
   for (let y = 0; y < height; y++) {
     const rowOff = y * width;
     for (let x = 2; x < width - 2; x++) {
       const p = rowOff + x;
-      if (src[p - 2] > 0 && src[p - 1] > 0 && src[p] > 0 && src[p + 1] > 0 && src[p + 2] > 0) {
+      if (fg[p - 2] === 1 && fg[p - 1] === 1 && fg[p] === 1 && fg[p + 1] === 1 && fg[p + 2] === 1) {
         tempHoriz[p] = 1;
       }
     }
@@ -1321,6 +1344,8 @@ export function backProjectAndFillMeshColors(
       sampleCounts,
       rawColors: new Float32Array(0),
       rawAssigned: new Uint8Array(0),
+      rawSourceViewIdx: new Int16Array(0),
+      viewLabels: [],
       lowConfidenceMask: new Uint8Array(0),
       filledColors: new Float32Array(0),
       triStatus: new Uint8Array(0),
@@ -1430,7 +1455,14 @@ export function backProjectAndFillMeshColors(
     }
 
     const backgroundRgb = detectBackgroundRgb(rgba, width, height);
-    const erodedModelMask = erodeBinaryMask2Px(idBuffer, width, height);
+    const erodedModelMask = erodeBinaryMask2Px(
+      idBuffer,
+      rgba,
+      width,
+      height,
+      backgroundRgb,
+      totalTriangles
+    );
     let skippedBackground = 0;
     let skippedSilhouetteEdge = 0;
     for (let p = 0; p < pixelCount; p++) {
@@ -1503,6 +1535,7 @@ export function backProjectAndFillMeshColors(
   const rawColors = new Float32Array(totalTriangles * 3);
   const filledColors = new Float32Array(totalTriangles * 3);
   const rawAssigned = new Uint8Array(totalTriangles);
+  const rawSourceViewIdx = new Int16Array(totalTriangles).fill(-1);
   const lowConfidenceMask = new Uint8Array(totalTriangles);
   const triStatus = new Uint8Array(totalTriangles);
 
@@ -1650,6 +1683,7 @@ export function backProjectAndFillMeshColors(
       filledColors[o3 + 1] = sample.g;
       filledColors[o3 + 2] = sample.b;
       rawAssigned[t] = 1;
+      rawSourceViewIdx[t] = candViewIdx[ci];
       triStatus[t] = 1;
       sampleCounts[t] = sample.count;
       assignedCount++;
@@ -1913,6 +1947,8 @@ export function backProjectAndFillMeshColors(
     sampleCounts,
     rawColors,
     rawAssigned,
+    rawSourceViewIdx,
+    viewLabels: preparedViews.map((pv) => pv.viewLabel),
     lowConfidenceMask,
     filledColors,
     triStatus,

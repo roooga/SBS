@@ -26,6 +26,112 @@ export type { PaletteRgb };
 
 export const MAX_TOOLHEAD_CLUSTERS = 4;
 export const DEFAULT_CLUSTER_THRESHOLD = 10;
+export const SEAM_NOISE_MAX_WEIGHT_FRACTION = 0.003;
+export const BRIDGE_BLEND_MAX_PERP_DIST = 22;
+export const BRIDGE_BLEND_MAX_REL_DIST = 0.15;
+
+interface ClusterCentroidLike {
+  meanR: number;
+  meanG: number;
+  meanB: number;
+  pixelCount: number;
+}
+
+const maxChanRgbDist = (
+  r1: number,
+  g1: number,
+  b1: number,
+  r2: number,
+  g2: number,
+  b2: number
+) => Math.max(Math.abs(r1 - r2), Math.abs(g1 - g2), Math.abs(b1 - b2));
+
+function findMicroNoiseMergePair(
+  clusters: readonly ClusterCentroidLike[],
+  totalWeight: number,
+  maxWeightFraction: number
+): [number, number, number] | null {
+  if (totalWeight <= 0) return null;
+  let bestI = -1;
+  let bestJ = -1;
+  let bestD = Infinity;
+  for (let i = 0; i < clusters.length; i++) {
+    if (clusters[i].pixelCount / totalWeight >= maxWeightFraction) continue;
+    for (let j = 0; j < clusters.length; j++) {
+      if (i === j) continue;
+      const d = maxChanRgbDist(
+        clusters[i].meanR,
+        clusters[i].meanG,
+        clusters[i].meanB,
+        clusters[j].meanR,
+        clusters[j].meanG,
+        clusters[j].meanB
+      );
+      if (d < bestD) {
+        bestD = d;
+        bestI = i;
+        bestJ = j;
+      }
+    }
+  }
+  return bestI !== -1 ? [bestI, bestJ, bestD] : null;
+}
+
+/**
+ * Finds a small (<5%) anti-aliased edge-blend cluster lying along the RGB segment between two
+ * larger distinct clusters, returning [smallIdx, closerEndpointIdx, maxChanDist] so it merges
+ * before forcing two real colour regions together under the 4-slot cap.
+ */
+function findBetweenClusterBlendMergePair(
+  clusters: readonly ClusterCentroidLike[],
+  totalWeight: number,
+  maxAreaFraction: number
+): [number, number, number] | null {
+  if (totalWeight <= 0) return null;
+  let bestPair: [number, number, number] | null = null;
+  let bestPerp = Infinity;
+
+  for (let i = 0; i < clusters.length; i++) {
+    const p = clusters[i];
+    if (p.pixelCount / totalWeight >= maxAreaFraction) continue;
+    for (let a = 0; a < clusters.length; a++) {
+      if (a === i || clusters[a].pixelCount <= p.pixelCount) continue;
+      const ca = clusters[a];
+      for (let b = a + 1; b < clusters.length; b++) {
+        if (b === i || clusters[b].pixelCount <= p.pixelCount) continue;
+        const cb = clusters[b];
+        const dx = cb.meanR - ca.meanR;
+        const dy = cb.meanG - ca.meanG;
+        const dz = cb.meanB - ca.meanB;
+        const lenSq = dx * dx + dy * dy + dz * dz;
+        if (lenSq < 1600) continue; // require endpoints >= 40 Euclidean units apart
+
+        const t =
+          ((p.meanR - ca.meanR) * dx + (p.meanG - ca.meanG) * dy + (p.meanB - ca.meanB) * dz) /
+          lenSq;
+        if (t < 0.15 || t > 0.85) continue;
+
+        const perp = Math.hypot(
+          p.meanR - (ca.meanR + t * dx),
+          p.meanG - (ca.meanG + t * dy),
+          p.meanB - (ca.meanB + t * dz)
+        );
+        const segLen = Math.sqrt(lenSq);
+        if (perp > BRIDGE_BLEND_MAX_PERP_DIST || perp > BRIDGE_BLEND_MAX_REL_DIST * segLen) {
+          continue;
+        }
+        if (perp < bestPerp) {
+          const dA = maxChanRgbDist(p.meanR, p.meanG, p.meanB, ca.meanR, ca.meanG, ca.meanB);
+          const dB = maxChanRgbDist(p.meanR, p.meanG, p.meanB, cb.meanR, cb.meanG, cb.meanB);
+          const targetIdx = dA <= dB ? a : b;
+          bestPerp = perp;
+          bestPair = [i, targetIdx, Math.min(dA, dB)];
+        }
+      }
+    }
+  }
+  return bestPair;
+}
 export const KMEANS_RESTARTS = 1;
 export const KMEANS_MAX_ITERS = 1;
 
@@ -53,6 +159,43 @@ export interface ReducedColorCluster {
   mergeNote?: string;
 }
 
+export interface DiscoveredClusterSnapshot {
+  id: number;
+  hex: string;
+  meanRgb: [number, number, number];
+  pixelCount: number;
+}
+
+export interface ClusterMergeStep {
+  step: number;
+  keepId: number;
+  dropId: number;
+  keepSourceIds: number[];
+  dropSourceIds: number[];
+  keepHex: string;
+  keepMeanRgb: [number, number, number];
+  keepPixelCount: number;
+  dropHex: string;
+  dropMeanRgb: [number, number, number];
+  dropPixelCount: number;
+  distance: number;
+  clusterCountBefore: number;
+  triggeredByThreshold: boolean;
+  triggeredByMaxSlots: boolean;
+  triggerReason: 'threshold' | 'four-slot-limit' | 'both';
+  mergedHex: string;
+  mergedMeanRgb: [number, number, number];
+  mergedPixelCount: number;
+}
+
+export interface ColorReductionDiagnostics {
+  thresholdUsed: number;
+  maxSlots: number;
+  discoveredBeforeMerge: DiscoveredClusterSnapshot[];
+  merges: ClusterMergeStep[];
+  triStep1ClusterId: Int32Array;
+}
+
 export interface ColorReductionResult {
   clusters: ReducedColorCluster[];
   /** Fixed integer RGB palette ordered identically to `clusters`. */
@@ -67,6 +210,8 @@ export interface ColorReductionResult {
   totalMeshArea: number;
   inertia: number;
   shadowMergedCount: number;
+  /** Read-only diagnostic snapshots of Step 1 discovery and Step 2 merges. */
+  diagnostics?: ColorReductionDiagnostics;
 }
 
 export interface ClusterToolheadRow {
@@ -265,16 +410,9 @@ export function reduceMeshAlbedoColorsFromBuffers(
   // Step 1: Distance-based palette discovery (never fixed-k):
   // Add a new cluster whenever a sample is farther than `threshold` (max-channel dist)
   // from every existing centroid; otherwise update the closest cluster's running mean.
-  const maxChanDist = (
-    r1: number,
-    g1: number,
-    b1: number,
-    r2: number,
-    g2: number,
-    b2: number
-  ) => Math.max(Math.abs(r1 - r2), Math.abs(g1 - g2), Math.abs(b1 - b2));
-
   interface DistClusterState {
+    id: number;
+    sourceIds: number[];
     sumR: number;
     sumG: number;
     sumB: number;
@@ -286,6 +424,8 @@ export function reduceMeshAlbedoColorsFromBuffers(
 
   const discovered: DistClusterState[] = [];
   const safeThreshold = Math.max(0, threshold);
+  const triStep1ClusterId = new Int32Array(triCount).fill(-1);
+  let nextDiscoveredId = 0;
   const progressStep = Math.max(1, Math.floor(activeCount / 10));
 
   for (let i = 0; i < activeCount; i++) {
@@ -300,7 +440,7 @@ export function reduceMeshAlbedoColorsFromBuffers(
     let bestD = Infinity;
     for (let c = 0; c < discovered.length; c++) {
       const cl = discovered[c];
-      const d = maxChanDist(r, g, b, cl.meanR, cl.meanG, cl.meanB);
+      const d = maxChanRgbDist(r, g, b, cl.meanR, cl.meanG, cl.meanB);
       if (d < bestD) {
         bestD = d;
         bestIdx = c;
@@ -308,7 +448,10 @@ export function reduceMeshAlbedoColorsFromBuffers(
     }
 
     if (bestIdx === -1 || bestD > safeThreshold) {
+      const newId = nextDiscoveredId++;
       discovered.push({
+        id: newId,
+        sourceIds: [newId],
         sumR: r * w,
         sumG: g * w,
         sumB: b * w,
@@ -317,6 +460,7 @@ export function reduceMeshAlbedoColorsFromBuffers(
         meanG: g,
         meanB: b,
       });
+      triStep1ClusterId[t] = newId;
     } else {
       const target = discovered[bestIdx];
       target.sumR += r * w;
@@ -326,6 +470,7 @@ export function reduceMeshAlbedoColorsFromBuffers(
       target.meanR = target.sumR / target.pixelCount;
       target.meanG = target.sumG / target.pixelCount;
       target.meanB = target.sumB / target.pixelCount;
+      triStep1ClusterId[t] = target.id;
     }
 
     if ((i + 1) % progressStep === 0) {
@@ -342,15 +487,38 @@ export function reduceMeshAlbedoColorsFromBuffers(
   // Sort discovered clusters by pixel count descending BEFORE merging
   discovered.sort((a, b) => b.pixelCount - a.pixelCount);
 
+  const discoveredBeforeMerge: DiscoveredClusterSnapshot[] = discovered.map((cl) => ({
+    id: cl.id,
+    hex: rgbBytesToHex(cl.meanR, cl.meanG, cl.meanB),
+    meanRgb: [cl.meanR, cl.meanG, cl.meanB],
+    pixelCount: cl.pixelCount,
+  }));
+  const merges: ClusterMergeStep[] = [];
+
   // Step 2: NEVER merge a cluster because it is small!
   // Merge ONLY when two centroids are closer than THRESHOLD (closest pair first),
   // or if cluster count exceeds maxSlots keep merging closest pair until it fits.
-  const mergeClosestPair = (idxA: number, idxB: number) => {
+  const mergeClosestPair = (idxA: number, idxB: number, distance: number) => {
+    const clusterCountBefore = discovered.length;
+    const triggeredByThreshold = distance < safeThreshold;
+    const triggeredByMaxSlots = clusterCountBefore > maxSlots;
+    const triggerReason: ClusterMergeStep['triggerReason'] =
+      triggeredByThreshold && triggeredByMaxSlots
+        ? 'both'
+        : triggeredByThreshold
+          ? 'threshold'
+          : 'four-slot-limit';
     const keepIdx =
       discovered[idxA].pixelCount >= discovered[idxB].pixelCount ? idxA : idxB;
     const dropIdx = keepIdx === idxA ? idxB : idxA;
     const keep = discovered[keepIdx];
     const drop = discovered[dropIdx];
+    const keepSourceIds = [...keep.sourceIds];
+    const dropSourceIds = [...drop.sourceIds];
+    const keepMeanRgb: [number, number, number] = [keep.meanR, keep.meanG, keep.meanB];
+    const keepPixelCount = keep.pixelCount;
+    const dropMeanRgb: [number, number, number] = [drop.meanR, drop.meanG, drop.meanB];
+    const dropPixelCount = drop.pixelCount;
     keep.sumR += drop.sumR;
     keep.sumG += drop.sumG;
     keep.sumB += drop.sumB;
@@ -358,8 +526,32 @@ export function reduceMeshAlbedoColorsFromBuffers(
     keep.meanR = keep.sumR / keep.pixelCount;
     keep.meanG = keep.sumG / keep.pixelCount;
     keep.meanB = keep.sumB / keep.pixelCount;
+    keep.sourceIds.push(...drop.sourceIds);
+    merges.push({
+      step: merges.length + 1,
+      keepId: keep.id,
+      dropId: drop.id,
+      keepSourceIds,
+      dropSourceIds,
+      keepHex: rgbBytesToHex(keepMeanRgb[0], keepMeanRgb[1], keepMeanRgb[2]),
+      keepMeanRgb,
+      keepPixelCount,
+      dropHex: rgbBytesToHex(dropMeanRgb[0], dropMeanRgb[1], dropMeanRgb[2]),
+      dropMeanRgb,
+      dropPixelCount,
+      distance,
+      clusterCountBefore,
+      triggeredByThreshold,
+      triggeredByMaxSlots,
+      triggerReason,
+      mergedHex: rgbBytesToHex(keep.meanR, keep.meanG, keep.meanB),
+      mergedMeanRgb: [keep.meanR, keep.meanG, keep.meanB],
+      mergedPixelCount: keep.pixelCount,
+    });
     discovered.splice(dropIdx, 1);
   };
+
+  const totalSampleWeight = discovered.reduce((s, cl) => s + cl.pixelCount, 0);
 
   while (discovered.length > 1) {
     let bestI = -1;
@@ -367,7 +559,7 @@ export function reduceMeshAlbedoColorsFromBuffers(
     let bestD = Infinity;
     for (let i = 0; i < discovered.length; i++) {
       for (let j = i + 1; j < discovered.length; j++) {
-        const d = maxChanDist(
+        const d = maxChanRgbDist(
           discovered[i].meanR,
           discovered[i].meanG,
           discovered[i].meanB,
@@ -382,8 +574,23 @@ export function reduceMeshAlbedoColorsFromBuffers(
         }
       }
     }
-    if (bestD < safeThreshold || discovered.length > maxSlots) {
-      mergeClosestPair(bestI, bestJ);
+    if (bestD < safeThreshold) {
+      mergeClosestPair(bestI, bestJ, bestD);
+    } else if (discovered.length > maxSlots) {
+      // When forced above maxSlots, absorb sub-0.3% seam noise or <5% linear edge-blend
+      // clusters (e.g. White+Navy anti-aliased #8D8E96) before merging real colour regions.
+      const fallbackPair =
+        findMicroNoiseMergePair(discovered, totalSampleWeight, SEAM_NOISE_MAX_WEIGHT_FRACTION) ??
+        findBetweenClusterBlendMergePair(
+          discovered,
+          totalSampleWeight,
+          BETWEEN_CLUSTER_MAX_AREA_FRACTION
+        );
+      if (fallbackPair) {
+        mergeClosestPair(fallbackPair[0], fallbackPair[1], fallbackPair[2]);
+      } else {
+        mergeClosestPair(bestI, bestJ, bestD);
+      }
     } else {
       break;
     }
@@ -448,7 +655,7 @@ export function reduceMeshAlbedoColorsFromBuffers(
       const t = activeIndices[i];
       if (seedTriCounts[triCluster[t]] <= 1) continue;
       const o = t * 3;
-      const d = maxChanDist(
+      const d = maxChanRgbDist(
         filledColors[o],
         filledColors[o + 1],
         filledColors[o + 2],
@@ -508,6 +715,13 @@ export function reduceMeshAlbedoColorsFromBuffers(
     totalMeshArea,
     inertia: finalInertia,
     shadowMergedCount: 0,
+    diagnostics: {
+      thresholdUsed: safeThreshold,
+      maxSlots,
+      discoveredBeforeMerge,
+      merges,
+      triStep1ClusterId,
+    },
   };
 }
 
