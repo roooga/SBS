@@ -68,7 +68,11 @@ self.onmessage = (event: MessageEvent<ReduceWorkerRequest>) => {
       threshold
     );
     const doneMsg: ReduceWorkerResponse = { type: 'done', jobId, result };
-    (self as unknown as Worker).postMessage(doneMsg, [result.triCluster.buffer]);
+    const transferList: Transferable[] = [result.triCluster.buffer];
+    if (result.diagnostics?.triStep1ClusterId) {
+      transferList.push(result.diagnostics.triStep1ClusterId.buffer);
+    }
+    (self as unknown as Worker).postMessage(doneMsg, transferList);
   } catch (err) {
     const errMsg: ReduceWorkerResponse = {
       type: 'error',
