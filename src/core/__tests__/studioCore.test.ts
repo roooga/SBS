@@ -113,6 +113,7 @@ import {
   reduceMeshAlbedoColorsFromBuffers,
   seedToolheadHexesFromClusters,
 } from '../aiAssistColorReduce';
+import { buildAiAssistSampleDiagnosticReport } from '../aiAssistDiagnosticExport';
 import {
   compressIdBufferRle,
   computeMeshFileHash,
@@ -4504,5 +4505,274 @@ describe('Smart Fill By Angle Cursor Area Selection', () => {
     const st = computeMeshStats(mesh);
     expect(st.toolheadTriangles).toEqual([0, 1, 1, 0]);
     geo.dispose();
+  });
+
+  it('buildAiAssistSampleDiagnosticReport records direct ROI samples only, pre-merge centroids, and merge triggers', () => {
+    const pos = new Float32Array([
+      0, 0, 0, 10, 0, 0, 0, 10, 0,
+      0, 0, 1, 10, 0, 1, 0, 10, 1,
+      0, 0, 2, 10, 0, 2, 0, 10, 2,
+      0, 0, 3, 10, 0, 3, 0, 10, 3,
+      0, 0, 4, 10, 0, 4, 0, 10, 4,
+      0, 0, 5, 10, 0, 5, 0, 10, 5,
+    ]);
+    const filledColors = new Float32Array([
+      160, 25, 42,   // tri 0: direct red #A0192A
+      162, 27, 44,   // tri 1: direct red (within T=10 of tri 0)
+      203, 111, 7,   // tri 2: Fill only (must be excluded from rows/histogram!)
+      20, 40, 200,   // tri 3: direct blue
+      240, 235, 225, // tri 4: direct white
+      40, 160, 60,   // tri 5: direct green
+    ]);
+    const rawAssigned = new Uint8Array([1, 1, 0, 1, 1, 1]);
+    const triStatus = new Uint8Array([1, 1, 2, 1, 1, 1]);
+    const sampleCounts = new Uint32Array([9, 4, 0, 9, 9, 9]);
+    const rawSourceViewIdx = new Int16Array([0, 1, -1, 0, 1, 0]);
+
+    const red = reduceMeshAlbedoColorsFromBuffers(
+      pos,
+      filledColors,
+      triStatus,
+      undefined,
+      null,
+      sampleCounts,
+      rawAssigned,
+      null,
+      10
+    );
+
+    expect(red.diagnostics?.discoveredBeforeMerge.length).toBeGreaterThanOrEqual(4);
+    expect(red.diagnostics?.thresholdUsed).toBe(10);
+
+    const projStub = {
+      totalTriangles: 6,
+      sampleCounts,
+      rawColors: new Float32Array(filledColors),
+      rawAssigned,
+      rawSourceViewIdx,
+      viewLabels: ['Front', 'Back'],
+      lowConfidenceMask: new Uint8Array(6),
+      filledColors: new Float32Array(filledColors),
+      triStatus,
+      assignedCount: 5,
+      preFillUnassignedCount: 1,
+      filledCount: 1,
+      stillUnassignedCount: 0,
+      shadowRejectedCount: 0,
+      lowConfidenceCount: 0,
+      assignedPercent: 83.3,
+      preFillUnassignedPercent: 16.7,
+      filledPercent: 16.7,
+      stillUnassignedPercent: 0,
+      unassignedAreaPercent: 0,
+      perViewAssignedCounts: [],
+      totalAcceptedPixels: 40,
+      viewDiagnostics: [],
+      viewDiagnosticsByRowId: {},
+    };
+
+    const report = buildAiAssistSampleDiagnosticReport({
+      runLabel: 'Test Run @ T10',
+      roi: {
+        triIds: new Uint32Array([0, 1, 2]),
+        sourceClusterHex: '#9D2026',
+        sourceClusterIndex: 0,
+        sourceViews: ['Front', 'Back'],
+        capturedAtIso: '2026-12-12T00:00:00.000Z',
+      },
+      runCapture: {
+        assignedViews: ['Front', 'Back'],
+        threshold: 10,
+        preReductionFilledColors: filledColors,
+        capturedAtIso: '2026-12-12T00:00:00.000Z',
+      },
+      projectionData: projStub,
+      reduction: red,
+    });
+
+    expect(report).toContain('Threshold Used: 10');
+    expect(report).toContain('Assigned Views (2): Front, Back');
+    expect(report).toContain('Direct sampled triangles (rawAssigned[t] === 1): 2');
+    expect(report).toContain('Triangles with NO direct sample (rawAssigned[t] !== 1): 1 (of which Fill triStatus===2: 1)');
+    expect(report).toContain('0\tFront\t160,25,42\t#A0192A\t9');
+    expect(report).toContain('1\tBack\t162,27,44\t#A21B2C\t4');
+    expect(report).not.toContain('#CB6F07');
+  });
+
+  it('erodes imported background halo inside shifted ID mask and absorbs sub-0.3% seam noise before merging hair and navy', () => {
+    // 1. Imported background halo inside idBuffer (>2px from id=0, <=2px from #808080 bg) is rejected,
+    //    while an interior #888888 grey surface (>=3px inside both masks) is accepted.
+    const frontFace = {
+      name: 'halo-front',
+      positions: new Float32Array([
+        -4, 0, -4, 4, 0, -4, 0, 0, 4,
+      ]),
+      faceToolheads: new Uint8Array([0]),
+    };
+    const camFront = computeAiAssistViewCamera(frontFace, 'Front');
+    const vp = new THREE.Matrix4().multiplyMatrices(camFront.projectionMatrix, camFront.matrixWorldInverse);
+    const W = 64;
+    const H = 64;
+    const centX = 0, centY = 0, centZ = (-4 - 4 + 4) / 3;
+    const m = vp.elements;
+    const cw = m[3] * centX + m[7] * centY + m[11] * centZ + m[15];
+    const px = Math.floor(((m[0] * centX + m[4] * centY + m[8] * centZ + m[12]) / cw * 0.5 + 0.5) * W);
+    const py = Math.floor((0.5 - 0.5 * ((m[1] * centX + m[5] * centY + m[9] * centZ + m[13]) / cw)) * H);
+
+    const idBuffer = new Uint32Array(W * H).fill(1); // whole 64x64 ID mask active except outer 4px
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        if (x < 4 || x >= W - 4 || y < 4 || y >= H - 4) idBuffer[y * W + x] = 0;
+      }
+    }
+    const depthBuffer = new Float32Array(W * H).fill(0.5);
+    const rgbaHalo = new Uint8ClampedArray(W * H * 4);
+    for (let i = 0; i < W * H; i++) {
+      rgbaHalo[i * 4] = 128; rgbaHalo[i * 4 + 1] = 128; rgbaHalo[i * 4 + 2] = 128; rgbaHalo[i * 4 + 3] = 255;
+    }
+    // Leave #808080 bg at y = py + 2 so (px, py) is 2px from the imported bg edge!
+    for (let y = py - 6; y <= py + 1; y++) {
+      for (let x = px - 6; x <= px + 6; x++) {
+        const o = (y * W + x) * 4;
+        rgbaHalo[o] = 136; rgbaHalo[o + 1] = 136; rgbaHalo[o + 2] = 136;
+      }
+    }
+    const haloProj = backProjectAndFillMeshColors(frontFace, [{
+      viewName: 'Front',
+      idBuffer,
+      depthBuffer,
+      cameraMatrix: new Float32Array(vp.elements),
+      cameraWorldMatrix: new Float32Array(camFront.matrixWorld.elements),
+      projectionMatrix: new Float32Array(camFront.projectionMatrix.elements),
+      rgba: rgbaHalo,
+      width: W,
+      height: H,
+    }]);
+    expect(haloProj.rawAssigned[0]).toBe(0); // (px,py) rejected because <=2px from #808080 imported bg
+
+    // Now extend interior #888888 beyond 2px on all sides -> valid grey surface IS sampled!
+    for (let y = py - 6; y <= py + 6; y++) {
+      for (let x = px - 6; x <= px + 6; x++) {
+        const o = (y * W + x) * 4;
+        rgbaHalo[o] = 136; rgbaHalo[o + 1] = 136; rgbaHalo[o + 2] = 136;
+      }
+    }
+    const greyProj = backProjectAndFillMeshColors(frontFace, [{
+      viewName: 'Front',
+      idBuffer,
+      depthBuffer,
+      cameraMatrix: new Float32Array(vp.elements),
+      cameraWorldMatrix: new Float32Array(camFront.matrixWorld.elements),
+      projectionMatrix: new Float32Array(camFront.projectionMatrix.elements),
+      rgba: rgbaHalo,
+      width: W,
+      height: H,
+    }]);
+    expect(greyProj.rawAssigned[0]).toBe(1);
+    expect([greyProj.rawColors[0], greyProj.rawColors[1], greyProj.rawColors[2]]).toEqual([136, 136, 136]);
+
+    // 2. Sub-0.3% seam noise (#858182) is absorbed before merging Navy (#22334D) + Brown Hair (#5C3D29)
+    const N = 500;
+    const pos = new Float32Array(N * 9);
+    const cols = new Float32Array(N * 3);
+    const status = new Uint8Array(N).fill(1);
+    const weights = new Uint32Array(N).fill(9);
+    for (let t = 0; t < N; t++) {
+      const x = t * 2;
+      pos.set([x, 0, 0, x + 1, 0, 0, x, 1, 0], t * 9);
+      if (t === 0) {
+        cols.set([133, 129, 130], t * 3); // #858182 seam noise
+        weights[t] = 1; // 1 / 4492 = 0.022% weight (< 0.3%)
+      } else if (t < 200) {
+        cols.set([236, 236, 236], t * 3); // White
+      } else if (t < 350) {
+        cols.set([34, 51, 77], t * 3); // Dark Navy #22334D
+      } else if (t < 430) {
+        cols.set([239, 195, 166], t * 3); // Peach Skin
+      } else {
+        cols.set([92, 61, 41], t * 3); // Brown Hair #5C3D29 (70 tris ~14%)
+      }
+    }
+    const red = reduceMeshAlbedoColorsFromBuffers(pos, cols, status, undefined, null, weights, status, null, 10, 4);
+    expect(red.clusters.length).toBe(4);
+    const hexes = red.clusters.map((c) => c.hex);
+    expect(hexes).toContain('#ECECEC');
+    expect(hexes).toContain('#22334D');
+    expect(hexes).toContain('#EFC3A6');
+    expect(hexes).toContain('#5C3D29');
+
+    // 3. 1.3% linear anti-aliased edge-blend cluster (#8D8E96 between White #ECEBEB & Navy #22334D)
+    //    is merged into its endpoint instead of merging Navy (#22334D) + Brown Hair (#5C3D29)!
+    const N3 = 1000;
+    const pos3 = new Float32Array(N3 * 9);
+    const cols3 = new Float32Array(N3 * 3);
+    const status3 = new Uint8Array(N3).fill(1);
+    const weights3 = new Uint32Array(N3).fill(1);
+    for (let t = 0; t < N3; t++) {
+      const x = t * 2;
+      pos3.set([x, 0, 0, x + 1, 0, 0, x, 1, 0], t * 9);
+      if (t < 535) cols3.set([236, 235, 235], t * 3); // #ECEBEB 53.5%
+      else if (t < 735) cols3.set([34, 51, 77], t * 3); // #22334D 20.0%
+      else if (t < 902) cols3.set([239, 195, 166], t * 3); // #EFC3A6 16.7%
+      else if (t < 987) cols3.set([92, 61, 41], t * 3); // #5C3D29 Brown Hair 8.5%
+      else cols3.set([141, 142, 150], t * 3); // #8D8E96 White+Navy seam blend 1.3%
+    }
+    const redBridge = reduceMeshAlbedoColorsFromBuffers(pos3, cols3, status3, undefined, null, weights3, status3, null, 10, 4);
+    expect(redBridge.clusters.length).toBe(4);
+    const bridgeHexes = redBridge.clusters.map((c) => c.hex);
+    expect(bridgeHexes).toContain('#5C3D29');
+    expect(bridgeHexes).toContain('#22334D');
+    expect(bridgeHexes).toContain('#EFC3A6');
+    expect(bridgeHexes).not.toContain('#8D8E96');
+  });
+
+  it('parse3MF scans triangle attributes strictly within tag bounds and emits monotonic import progress', async () => {
+    const zip = new JSZip();
+    const triCount = 400;
+    const verticesXml =
+      '<vertex x="0" y="0" z="0"/>\n' +
+      '<vertex x="10" y="0" z="0"/>\n' +
+      '<vertex x="0" y="10" z="0"/>\n' +
+      '<vertex x="0" y="0" z="10"/>';
+    const triLines: string[] = [];
+    for (let i = 0; i < triCount - 1; i++) {
+      triLines.push('<triangle v1="0" v2="1" v3="2"/>');
+    }
+    triLines.push('<triangle v1="0" v2="1" v3="3" paint_color="8"/>');
+    const modelXml = `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+    <object id="1" type="model">
+      <mesh>
+        <vertices>${verticesXml}</vertices>
+        <triangles>${triLines.join('\n')}</triangles>
+      </mesh>
+    </object>
+  </resources>
+  <build>
+    <item objectid="1"/>
+  </build>
+</model>`;
+    zip.file('3D/3dmodel.model', modelXml);
+    const buf = await zip.generateAsync({ type: 'arraybuffer' });
+
+    const progressEvents: Array<{ percent: number; stage: string }> = [];
+    const parsed = await parse3MF(buf, 'BoundedAttrCheck', (percent, stage) => {
+      progressEvents.push({ percent, stage });
+    });
+
+    expect(parsed.mesh.positions.length).toBe(triCount * 9);
+    expect(parsed.mesh.faceToolheads[0]).toBe(0);
+    expect(parsed.mesh.faceToolheads[triCount - 2]).toBe(0);
+    expect(parsed.mesh.faceToolheads[triCount - 1]).toBe(1);
+    expect(progressEvents.length).toBeGreaterThanOrEqual(2);
+    for (let i = 0; i < progressEvents.length; i++) {
+      expect(progressEvents[i].percent).toBeGreaterThanOrEqual(0);
+      expect(progressEvents[i].percent).toBeLessThanOrEqual(100);
+      expect(progressEvents[i].stage.trim().length).toBeGreaterThan(0);
+      if (i > 0) {
+        expect(progressEvents[i].percent).toBeGreaterThanOrEqual(progressEvents[i - 1].percent);
+      }
+    }
   });
 });

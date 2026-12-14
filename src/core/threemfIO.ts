@@ -605,94 +605,90 @@ function findNextOpenTag(xml: string, prefix: string, from: number, limit: numbe
   return -1;
 }
 
-/** Fast zero-object attribute reader on an XML tag slice [start..end) */
-function readTagAttr(xml: string, start: number, end: number, attrName: string): string | undefined {
-  let pos = start;
+let attrValStart = -1;
+let attrValEnd = -1;
+
+/**
+ * Zero-allocation bounded XML attribute finder strictly within `xml[start..end)`.
+ * Never scans past `end`, eliminating O(N^2) full-document scans on dense 3MF meshes.
+ */
+function findTagAttrValueBounds(
+  xml: string,
+  start: number,
+  end: number,
+  attrName: string
+): boolean {
   const len = attrName.length;
-  while (pos < end) {
-    const idx = xml.indexOf(attrName, pos);
-    if (idx === -1 || idx >= end) return undefined;
-    const prev = idx > start ? xml.charCodeAt(idx - 1) : 32;
-    // Ensure word boundary before attribute name (whitespace or ':')
-    if (prev !== 32 && prev !== 9 && prev !== 10 && prev !== 13) {
-      pos = idx + len;
-      continue;
+  if (len === 0 || end - start < len + 3) return false;
+  const firstCode = attrName.charCodeAt(0);
+  const limit = end - len;
+
+  for (let i = start; i <= limit; i++) {
+    if (xml.charCodeAt(i) !== firstCode) continue;
+    const prev = i > start ? xml.charCodeAt(i - 1) : 32;
+    // Ensure whitespace boundary before attribute name
+    if (prev !== 32 && prev !== 9 && prev !== 10 && prev !== 13) continue;
+
+    let match = true;
+    for (let k = 1; k < len; k++) {
+      if (xml.charCodeAt(i + k) !== attrName.charCodeAt(k)) {
+        match = false;
+        break;
+      }
     }
-    let cur = idx + len;
+    if (!match) continue;
+
+    let cur = i + len;
     while (cur < end) {
       const ch = xml.charCodeAt(cur);
       if (ch === 32 || ch === 9 || ch === 10 || ch === 13) cur++;
       else break;
     }
-    if (cur >= end || xml.charCodeAt(cur) !== 61 /* '=' */) {
-      pos = idx + len;
-      continue;
-    }
+    if (cur >= end || xml.charCodeAt(cur) !== 61 /* '=' */) continue;
     cur++;
     while (cur < end) {
       const ch = xml.charCodeAt(cur);
       if (ch === 32 || ch === 9 || ch === 10 || ch === 13) cur++;
       else break;
     }
-    if (cur >= end) return undefined;
+    if (cur >= end) return false;
     const quote = xml.charCodeAt(cur);
-    if (quote !== 34 && quote !== 39) return undefined;
-    const valStart = cur + 1;
-    const valEnd = xml.indexOf(quote === 34 ? '"' : "'", valStart);
-    if (valEnd === -1 || valEnd > end) return undefined;
-    return xml.slice(valStart, valEnd);
+    if (quote !== 34 && quote !== 39) continue;
+    const vStart = cur + 1;
+    for (let vEnd = vStart; vEnd < end; vEnd++) {
+      if (xml.charCodeAt(vEnd) === quote) {
+        attrValStart = vStart;
+        attrValEnd = vEnd;
+        return true;
+      }
+    }
+    return false;
   }
-  return undefined;
+  return false;
 }
 
-/** Zero-allocation non-negative integer attribute reader for dense <triangle v1= v2= v3=/> loops */
+/** Fast bounded attribute reader on an XML tag range [start..end) */
+function readTagAttr(xml: string, start: number, end: number, attrName: string): string | undefined {
+  return findTagAttrValueBounds(xml, start, end, attrName)
+    ? xml.slice(attrValStart, attrValEnd)
+    : undefined;
+}
+
+/** Zero-allocation bounded non-negative integer attribute reader for dense <triangle v1= v2= v3=/> loops */
 function readTagIntAttr(xml: string, start: number, end: number, attrName: string): number {
-  let pos = start;
-  const len = attrName.length;
-  while (pos < end) {
-    const idx = xml.indexOf(attrName, pos);
-    if (idx === -1 || idx >= end) return -1;
-    const prev = idx > start ? xml.charCodeAt(idx - 1) : 32;
-    if (prev !== 32 && prev !== 9 && prev !== 10 && prev !== 13) {
-      pos = idx + len;
-      continue;
+  if (!findTagAttrValueBounds(xml, start, end, attrName)) return -1;
+  let val = 0;
+  let hasDigit = false;
+  for (let cur = attrValStart; cur < attrValEnd; cur++) {
+    const c = xml.charCodeAt(cur);
+    if (c >= 48 && c <= 57) {
+      val = val * 10 + (c - 48);
+      hasDigit = true;
+    } else if (c !== 32) {
+      return -1;
     }
-    let cur = idx + len;
-    while (cur < end) {
-      const ch = xml.charCodeAt(cur);
-      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) cur++;
-      else break;
-    }
-    if (cur >= end || xml.charCodeAt(cur) !== 61) {
-      pos = idx + len;
-      continue;
-    }
-    cur++;
-    while (cur < end) {
-      const ch = xml.charCodeAt(cur);
-      if (ch === 32 || ch === 9 || ch === 10 || ch === 13) cur++;
-      else break;
-    }
-    if (cur >= end) return -1;
-    const quote = xml.charCodeAt(cur);
-    if (quote !== 34 && quote !== 39) return -1;
-    cur++;
-    let val = 0;
-    let hasDigit = false;
-    while (cur < end) {
-      const c = xml.charCodeAt(cur);
-      if (c === quote) return hasDigit ? val : -1;
-      if (c >= 48 && c <= 57) {
-        val = val * 10 + (c - 48);
-        hasDigit = true;
-      } else if (c !== 32) {
-        return -1;
-      }
-      cur++;
-    }
-    return -1;
   }
-  return -1;
+  return hasDigit ? val : -1;
 }
 
 interface Parsed3mfComponent {
@@ -720,7 +716,11 @@ interface Parsed3mfModelDoc {
   buildItems: Parsed3mfComponent[];
 }
 
-async function parseModelXmlDocument(xml: string, normalizedPath: string): Promise<Parsed3mfModelDoc> {
+async function parseModelXmlDocument(
+  xml: string,
+  normalizedPath: string,
+  onScanFraction?: (fraction: number, detail: string) => void
+): Promise<Parsed3mfModelDoc> {
   const xmlLen = xml.length;
   const largeXml = xmlLen > 4_000_000;
   let unitScale = 1.0;
@@ -814,6 +814,10 @@ async function parseModelXmlDocument(xml: string, normalizedPath: string): Promi
           cur = vEnd + 1;
           vCounter++;
           if (largeXml && (vCounter & 0x1ffff) === 0) {
+            onScanFraction?.(
+              Math.min(0.45, (cur / Math.max(1, xmlLen)) * 0.9),
+              `Parsing vertices (${vCounter.toLocaleString()})...`
+            );
             await yieldToEventLoop();
           }
         }
@@ -871,6 +875,10 @@ async function parseModelXmlDocument(xml: string, normalizedPath: string): Promi
           cur = tEnd + 1;
           tCounter++;
           if (largeXml && (tCounter & 0x1ffff) === 0) {
+            onScanFraction?.(
+              Math.min(0.98, 0.45 + (cur / Math.max(1, xmlLen)) * 0.55),
+              `Parsing triangles (${tCounter.toLocaleString()})...`
+            );
             await yieldToEventLoop();
           }
         }
@@ -1007,8 +1015,10 @@ export interface Parsed3MFResult {
  */
 export async function parse3MF(
   buffer: ArrayBuffer,
-  fallbackName: string = 'Imported 3MF'
+  fallbackName: string = 'Imported 3MF',
+  onProgress?: (percent: number, stage: string) => void
 ): Promise<Parsed3MFResult> {
+  onProgress?.(4, 'Opening .3mf archive...');
   const zip = await JSZip.loadAsync(buffer);
 
   // Map normalized paths -> ZipObject
@@ -1020,16 +1030,27 @@ export async function parse3MF(
   }
 
   // Parse every .model file in the archive (yielding on large files so UI stays responsive)
+  const modelEntries = Array.from(zipByNormPath.entries()).filter(([normPath]) =>
+    normPath.endsWith('.model')
+  );
   const modelDocs = new Map<string, Parsed3mfModelDoc>();
-  for (const [normPath, fileObj] of zipByNormPath.entries()) {
-    if (normPath.endsWith('.model')) {
-      const xml = await fileObj.async('string');
-      modelDocs.set(normPath, await parseModelXmlDocument(xml, normPath));
-      if (xml.length > 1_000_000) {
-        await yieldToEventLoop();
-      }
+  for (let mi = 0; mi < modelEntries.length; mi++) {
+    const [normPath, fileObj] = modelEntries[mi];
+    const basePct = 10 + Math.round((mi / Math.max(1, modelEntries.length)) * 45);
+    const spanPct = Math.max(5, Math.round(45 / Math.max(1, modelEntries.length)));
+    onProgress?.(basePct, `Extracting ${normPath.split('/').pop() ?? normPath}...`);
+    const xml = await fileObj.async('string');
+    modelDocs.set(
+      normPath,
+      await parseModelXmlDocument(xml, normPath, (frac, detail) => {
+        onProgress?.(Math.min(55, basePct + Math.round(frac * spanPct)), detail);
+      })
+    );
+    if (xml.length > 1_000_000) {
+      await yieldToEventLoop();
     }
   }
+  onProgress?.(56, 'Assembling 3MF plates & settings...');
 
   if (modelDocs.size === 0) {
     throw new Error('No .model geometry file found inside .3mf archive.');

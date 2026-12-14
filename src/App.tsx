@@ -117,6 +117,12 @@ import {
 } from './core/aiAssistColorReduce';
 import type { ReduceWorkerResponse } from './workers/aiAssistReduce.worker';
 import {
+  AiAssistDiagnosticRoi,
+  AiAssistDiagnosticRunCapture,
+  buildAiAssistSampleDiagnosticReport,
+  downloadTextFile,
+} from './core/aiAssistDiagnosticExport';
+import {
   AiAssistSessionSummary,
   computeMeshFileHash,
   deleteAiAssistSession,
@@ -723,6 +729,14 @@ export function App() {
   const [aiProjectionData, setAiProjectionData] =
     useState<AiAssistTriangleProjectionData | null>(null);
   const [aiReduction, setAiReduction] = useState<ColorReductionResult | null>(null);
+  const aiReductionRef = useRef<ColorReductionResult | null>(null);
+  aiReductionRef.current = aiReduction;
+  const aiProjectionDataRef = useRef<AiAssistTriangleProjectionData | null>(null);
+  aiProjectionDataRef.current = aiProjectionData;
+  const [aiDiagRoi, setAiDiagRoi] = useState<AiAssistDiagnosticRoi | null>(null);
+  const aiDiagRoiRef = useRef<AiAssistDiagnosticRoi | null>(null);
+  aiDiagRoiRef.current = aiDiagRoi;
+  const aiDiagRunRef = useRef<AiAssistDiagnosticRunCapture | null>(null);
   const [aiClusterThreshold, setAiClusterThreshold] = useState<number>(DEFAULT_CLUSTER_THRESHOLD);
   const aiClusterThresholdRef = useRef<number>(aiClusterThreshold);
   aiClusterThresholdRef.current = aiClusterThreshold;
@@ -820,6 +834,7 @@ export function App() {
   const [importedPrintSettings, setImportedPrintSettings] =
     useState<Imported3MFPrintSettings | null>(null);
   const [importingName, setImportingName] = useState<string | null>(null);
+  const [importProgress, setImportProgress] = useState<{ percent: number; stage: string } | null>(null);
   const [toast, setToast] = useState<string>('Ready — Snapmaker U1 4-Toolhead Workspace');
 
   const stats = useMemo(
@@ -1160,6 +1175,9 @@ export function App() {
       // 5. Clusters: empty cluster list, cluster-to-slot map, cached centroids & reset cluster counter
       setAiProjectionData(null);
       setAiReduction(null);
+      setAiDiagRoi(null);
+      aiDiagRoiRef.current = null;
+      aiDiagRunRef.current = null;
       setAiClusterToToolhead([]);
       aiClusterToToolheadRef.current = [];
       setAiPinnedClusters({});
@@ -1204,6 +1222,7 @@ export function App() {
       setAiPreviewBusy(false);
       setAiCaptureBusy(false);
       setRuntimeError(null);
+      setRemountLoopBroken(false);
       setForceRawFallback(false);
       setPerfMetrics({ paintMs: 0, uploadMs: 0, renderMs: 0 });
       {
@@ -1580,10 +1599,27 @@ export function App() {
     if (importingName) return;
     const ext = file.name.split('.').pop()?.toLowerCase();
     const baseName = file.name.replace(/\.[^.]+$/, '');
-    const loadGen = ++modelGenerationRef.current;
+    let loadGen = ++modelGenerationRef.current;
+    const yieldToPaint = () =>
+      new Promise<void>((resolve) => {
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => setTimeout(resolve, 0));
+        } else {
+          setTimeout(resolve, 0);
+        }
+      });
+    const reportProgress = (percent: number, stage: string) => {
+      if (modelGenerationRef.current !== loadGen) return;
+      setImportProgress({
+        percent: Math.max(0, Math.min(100, Math.round(percent))),
+        stage,
+      });
+    };
+
     setImportingName(file.name);
+    reportProgress(2, 'Reading file...');
     showToast(`Importing ${file.name}...`);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await yieldToPaint();
     try {
       const buf = await file.arrayBuffer();
       if (modelGenerationRef.current !== loadGen) return;
@@ -1595,12 +1631,22 @@ export function App() {
       let extractedFilaments: Array<string | undefined> = [];
 
       if (ext === 'stl') {
+        reportProgress(20, 'Parsing STL triangles...');
+        await yieldToPaint();
+        if (modelGenerationRef.current !== loadGen) return;
         imported = parseSTL(buf, baseName);
+        reportProgress(56, 'STL geometry loaded');
       } else if (ext === 'obj') {
+        reportProgress(20, 'Parsing OBJ mesh...');
+        await yieldToPaint();
+        if (modelGenerationRef.current !== loadGen) return;
         const text = new TextDecoder().decode(buf);
         imported = parseOBJ(text, baseName);
+        reportProgress(56, 'OBJ geometry loaded');
       } else if (ext === '3mf') {
-        const res = await parse3MF(buf, baseName);
+        const res = await parse3MF(buf, baseName, (percent, stage) => {
+          reportProgress(percent, stage);
+        });
         if (modelGenerationRef.current !== loadGen) return;
         imported = res.mesh;
         nextPlates = res.plates;
@@ -1618,7 +1664,12 @@ export function App() {
       }
 
       const triCount = Math.floor(imported.positions.length / 9);
+      reportProgress(58, `Preparing scene (${triCount.toLocaleString()} triangles)...`);
+      await yieldToPaint();
+      if (modelGenerationRef.current !== loadGen) return;
+
       resetAll(triCount);
+      loadGen = modelGenerationRef.current;
 
       if (extractedColors.length > 0 || extractedFilaments.length > 0) {
         setToolheads((prev) =>
@@ -1647,16 +1698,34 @@ export function App() {
       setPickRangeTarget(null);
       setRangeDimensionsByAxis({ x: [], y: [], z: [] });
 
+      reportProgress(68, 'Analyzing mesh topology & stats...');
+      await yieldToPaint();
+      if (modelGenerationRef.current !== loadGen) return;
+
       const st = computeMeshStats(imported);
+
+      reportProgress(82, 'Detecting models & range bands...');
+      await yieldToPaint();
+      if (modelGenerationRef.current !== loadGen) return;
+
       const detected = extractPlateModels(imported);
       const multiModelNote =
         detected.models.length > 1 ? ` • ${detected.models.length} models on plate` : '';
       setRangeBandsByAxis(createRangeBandsByAxis(st.boundsMin, st.boundsMax));
       const plateNote =
         nextPlates.length > 1 ? ` • ${nextPlates.length} plates detected` : '';
+
+      reportProgress(92, 'Uploading geometry & building BVH...');
+      await yieldToPaint();
+      if (modelGenerationRef.current !== loadGen) return;
+
       const cleanImported = stripSlotArraysFromMesh(withOriginalColors(imported));
       setMeshData(cleanImported);
       setSlotRevision((r) => r + 1);
+      reportProgress(100, 'Ready');
+      await yieldToPaint();
+      if (modelGenerationRef.current !== loadGen) return;
+
       showToast(
         `Imported ${file.name} (${st.triangleCount.toLocaleString()} tris${plateNote}${multiModelNote})`
       );
@@ -1665,6 +1734,7 @@ export function App() {
       showToast(`Import failed: ${(err as Error).message}`);
     } finally {
       setImportingName(null);
+      setImportProgress(null);
     }
   };
 
@@ -2742,6 +2812,85 @@ export function App() {
     };
   }, [aiReduction, aiAssignment, sharedToolheadHexes, aiHighlightedCluster]);
 
+  const lockDiagnosticRoiFromHighlighted = useCallback(() => {
+    const red = aiReductionRef.current;
+    const hlIdx = aiHighlightedCluster;
+    if (!red || hlIdx === null || hlIdx < 0) {
+      showToast('Highlight a cluster row (e.g. #9D2026) in Reduced Clusters first.');
+      return null;
+    }
+    const ids: number[] = [];
+    const tc = red.triCluster;
+    for (let t = 0; t < tc.length; t++) {
+      if (tc[t] === hlIdx) ids.push(t);
+    }
+    if (ids.length === 0) {
+      showToast('Highlighted cluster contains 0 triangles.');
+      return null;
+    }
+    const row = aiAssignmentRef.current?.rows.find((r) => r.clusterIndex === hlIdx);
+    const nextRoi: AiAssistDiagnosticRoi = {
+      triIds: new Uint32Array(ids),
+      sourceClusterHex: row?.clusterHex ?? red.clusters[hlIdx]?.hex ?? '#UNKNOWN',
+      sourceClusterIndex: hlIdx,
+      sourceViews: [...(aiDiagRunRef.current?.assignedViews ?? [])],
+      capturedAtIso: new Date().toISOString(),
+    };
+    aiDiagRoiRef.current = nextRoi;
+    setAiDiagRoi(nextRoi);
+    showToast(
+      `Locked ROI: ${nextRoi.triIds.length.toLocaleString()} tris from ${nextRoi.sourceClusterHex}`
+    );
+    return nextRoi;
+  }, [aiHighlightedCluster]);
+
+  const exportDiagnosticSamplesFile = useCallback(
+    (fileName: string, runLabel: string) => {
+      const roi = aiDiagRoiRef.current;
+      const runCapture = aiDiagRunRef.current;
+      const proj = aiProjectionDataRef.current;
+      const red = aiReductionRef.current;
+      if (!roi) {
+        showToast('Lock ROI from the highlighted 5-view red cluster first.');
+        return null;
+      }
+      if (!runCapture || !proj || !red) {
+        showToast('Run Re-cluster at Threshold 10 first.');
+        return null;
+      }
+      const report = buildAiAssistSampleDiagnosticReport({
+        runLabel,
+        roi,
+        runCapture,
+        projectionData: proj,
+        reduction: red,
+      });
+      downloadTextFile(fileName, report);
+      showToast(`Exported ${fileName}`);
+      return report;
+    },
+    []
+  );
+
+  useEffect(() => {
+    (window as unknown as Record<string, unknown>).__SBS_AI_DIAGNOSTIC__ = {
+      lockRoiFromHighlighted: () => lockDiagnosticRoiFromHighlighted(),
+      getRoiInfo: () =>
+        aiDiagRoiRef.current
+          ? {
+              sourceClusterHex: aiDiagRoiRef.current.sourceClusterHex,
+              sourceClusterIndex: aiDiagRoiRef.current.sourceClusterIndex,
+              triangleCount: aiDiagRoiRef.current.triIds.length,
+              sourceViews: aiDiagRoiRef.current.sourceViews,
+            }
+          : null,
+      exportFiveViews: () =>
+        exportDiagnosticSamplesFile('aiassist-samples-fiveviews-t10.txt', 'All Five Views @ T10'),
+      exportFrontBack: () =>
+        exportDiagnosticSamplesFile('aiassist-samples-frontback-t10.txt', 'Front + Back @ T10'),
+    };
+  }, [lockDiagnosticRoiFromHighlighted, exportDiagnosticSamplesFile]);
+
   useEffect(() => {
     (window as unknown as Record<string, unknown>).__SBS_DEBUG__ = {
       getTriangleSlot: () => triangleSlotRef.current,
@@ -2784,6 +2933,12 @@ export function App() {
         { type: 'module' }
       );
       aiReduceWorkerRef.current = worker;
+      const pendingDiagRun: AiAssistDiagnosticRunCapture = {
+        assignedViews: aiLastViewInputsRef.current.map((v) => v.viewName ?? v.rowId ?? 'unknown'),
+        threshold: aiClusterThresholdRef.current,
+        preReductionFilledColors: new Float32Array(proj.filledColors),
+        capturedAtIso: new Date().toISOString(),
+      };
       setAiReduceProgress({
         restart: 0,
         totalRestarts: 10,
@@ -2826,6 +2981,7 @@ export function App() {
           })),
         };
         nextClusterIdCounterRef.current = baseClusterIdx + rawRed.clusters.length;
+        aiDiagRunRef.current = pendingDiagRun;
         setAiReduction(red);
         setAiHighlightedCluster(null);
         if (red.clusters.length === 0) {
@@ -2991,6 +3147,7 @@ export function App() {
         });
         setAiProjectionData(null);
         setAiReduction(null);
+        aiDiagRunRef.current = null;
         setAiClusterToToolhead([]);
         setAiPinnedClusters({});
         setAiHighlightedCluster(null);
@@ -3142,6 +3299,7 @@ export function App() {
       } else {
         setAiProjectionData(null);
         setAiReduction(null);
+        aiDiagRunRef.current = null;
         setAiClusterToToolhead([]);
         setAiPinnedClusters({});
         setAiHighlightedCluster(null);
@@ -4140,8 +4298,27 @@ export function App() {
           </div>
 
           {importingName && (
-            <div className="viewport-banner">
-              Importing {importingName} — parsing geometry &amp; building BVH...
+            <div
+              className="import-progress-card"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={importProgress?.percent ?? 0}
+              aria-label={`Importing ${importingName}`}
+            >
+              <div className="import-progress-head">
+                <span className="import-progress-title">Importing {importingName}</span>
+                <span className="import-progress-pct">{importProgress?.percent ?? 0}%</span>
+              </div>
+              <div className="import-progress-track">
+                <div
+                  className="import-progress-fill"
+                  style={{ width: `${importProgress?.percent ?? 0}%` }}
+                />
+              </div>
+              <div className="import-progress-stage">
+                {importProgress?.stage ?? 'Parsing geometry & building BVH...'}
+              </div>
             </div>
           )}
 
@@ -6473,6 +6650,41 @@ export function App() {
                             })}
                             </div>
                           )}
+
+                          <div className="mt-2 p-2 rounded border border-slate-700/70 bg-slate-900/60 space-y-1.5">
+                            <div className="flex items-center justify-between text-[10px] text-slate-300 mono">
+                              <span>Diagnostic ROI Export (Opt-In)</span>
+                              {aiDiagRoi && (
+                                <span className="text-emerald-400">
+                                  {aiDiagRoi.sourceClusterHex} ({aiDiagRoi.triIds.length.toLocaleString()} tris)
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              <button
+                                type="button"
+                                className="mini-btn"
+                                disabled={aiHighlightedCluster === null || aiReduceProgress !== null}
+                                onClick={lockDiagnosticRoiFromHighlighted}
+                                title="Click the red #9D2026 cluster row above in the 5-view run, then lock its triangle IDs"
+                              >
+                                {aiHighlightedCluster !== null ? 'Lock Highlighted ROI' : 'Select Cluster First'}
+                              </button>
+                              <button
+                                type="button"
+                                className="mini-btn"
+                                disabled={!aiDiagRoi || !aiReduction || aiReduceProgress !== null}
+                                onClick={() =>
+                                  exportDiagnosticSamplesFile(
+                                    'aiassist-samples-fiveviews-t10.txt',
+                                    'All Five Views @ T10'
+                                  )
+                                }
+                              >
+                                Export 5-view .txt
+                              </button>
+                            </div>
+                          </div>
                         </>
                       ) : null}
 
