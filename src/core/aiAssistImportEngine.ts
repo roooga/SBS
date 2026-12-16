@@ -879,6 +879,8 @@ export interface SilhouetteAlignmentResult {
   importedBox: SilhouetteBoundingBox | null;
   renderedBox: SilhouetteBoundingBox | null;
   scale: number;
+  scaleX?: number;
+  scaleY?: number;
   translateX: number;
   translateY: number;
   applied: boolean;
@@ -951,7 +953,9 @@ export function computeSilhouetteBoundingBoxFromIdBuffer(
 
 /**
  * Computes the bounding boxes of the imported foreground silhouette and the model ID silhouette,
- * then applies a uniform scale and translation so the two bounding boxes coincide.
+ * initializes scale/translation from the bounding boxes, then runs a fast coarse-to-fine
+ * IoU-maximizing refinement over (dx, dy, scaleX, scaleY) so alignment locks onto the body
+ * silhouette rather than extreme outlier spikes.
  * Uses nearest-neighbor sampling to preserve exact palette RGB values.
  */
 export function alignImportedImageToSilhouette(
@@ -979,27 +983,67 @@ export function alignImportedImageToSilhouette(
       importedBox,
       renderedBox,
       scale: 1,
+      scaleX: 1,
+      scaleY: 1,
       translateX: 0,
       translateY: 0,
       applied: false,
     };
   }
 
-  const scaleX = renderedBox.width / importedBox.width;
-  const scaleY = renderedBox.height / importedBox.height;
-  const scale = Math.sqrt(scaleX * scaleY);
+  const bboxScaleX = renderedBox.width / importedBox.width;
+  const bboxScaleY = renderedBox.height / importedBox.height;
+  const uniformScale = Math.sqrt(bboxScaleX * bboxScaleY);
   const srcCx = (importedBox.minX + importedBox.maxX + 1) * 0.5;
   const srcCy = (importedBox.minY + importedBox.maxY + 1) * 0.5;
   const dstCx = (renderedBox.minX + renderedBox.maxX + 1) * 0.5;
   const dstCy = (renderedBox.minY + renderedBox.maxY + 1) * 0.5;
-  const translateX = dstCx - srcCx * scale;
-  const translateY = dstCy - srcCy * scale;
 
+  // Build full-resolution binary foreground masks & foreground area/centroid once
+  const pixelCount = width * height;
+  const fullImpFg = new Uint8Array(pixelCount);
+  const fullIdFg = new Uint8Array(pixelCount);
+  let totalFullIdFg = 0;
+  let totalFullImpFg = 0;
+  let sumIdX = 0;
+  let sumIdY = 0;
+  let sumImpX = 0;
+  let sumImpY = 0;
+  let identityInter = 0;
+  let identityExtra = 0;
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const p = row + x;
+      const o = p * 4;
+      const imp = isBackgroundRgb(importedRgba[o], importedRgba[o + 1], importedRgba[o + 2], bg) ? 0 : 1;
+      const id = idBuffer[p] > 0 ? 1 : 0;
+      fullImpFg[p] = imp;
+      fullIdFg[p] = id;
+      if (id === 1) {
+        totalFullIdFg++;
+        sumIdX += x + 0.5;
+        sumIdY += y + 0.5;
+      }
+      if (imp === 1) {
+        totalFullImpFg++;
+        sumImpX += x + 0.5;
+        sumImpY += y + 0.5;
+        if (id === 1) identityInter++;
+        else identityExtra++;
+      }
+    }
+  }
+
+  // Fast exit when already pixel-identical
+  const identityUnion = totalFullIdFg + identityExtra;
+  const identityIoU = identityUnion > 0 ? identityInter / identityUnion : 0;
   if (
-    scaleX === 1 &&
-    scaleY === 1 &&
+    bboxScaleX === 1 &&
+    bboxScaleY === 1 &&
     importedBox.minX === renderedBox.minX &&
-    importedBox.minY === renderedBox.minY
+    importedBox.minY === renderedBox.minY &&
+    identityIoU >= 0.9999
   ) {
     return {
       rgba: new Uint8ClampedArray(importedRgba),
@@ -1007,16 +1051,329 @@ export function alignImportedImageToSilhouette(
       importedBox,
       renderedBox,
       scale: 1,
+      scaleX: 1,
+      scaleY: 1,
       translateX: 0,
       translateY: 0,
       applied: false,
     };
   }
 
-  const invScale = 1 / scale;
+  const evalMaskIoU = (
+    impMask: Uint8Array,
+    idMask: Uint8Array,
+    w: number,
+    h: number,
+    sCx: number,
+    sCy: number,
+    dCx: number,
+    dCy: number,
+    scX: number,
+    scY: number,
+    offX: number,
+    offY: number,
+    totalIdFg: number,
+    impW: number,
+    impH: number
+  ): number => {
+    if (scX <= 1e-4 || scY <= 1e-4 || totalIdFg === 0) return 0;
+    const invScX = 1 / scX;
+    const invScY = 1 / scY;
+    const halfW = impW * 0.5 * scX + 2;
+    const halfH = impH * 0.5 * scY + 2;
+    const minY = Math.max(0, Math.floor(dCy + offY - halfH));
+    const maxY = Math.min(h - 1, Math.ceil(dCy + offY + halfH));
+    const minX = Math.max(0, Math.floor(dCx + offX - halfW));
+    const maxX = Math.min(w - 1, Math.ceil(dCx + offX + halfW));
+
+    let inter = 0;
+    let extra = 0;
+    for (let dy = minY; dy <= maxY; dy++) {
+      const sy = Math.floor(sCy + (dy + 0.5 - dCy - offY) * invScY);
+      if (sy < 0 || sy >= h) continue;
+      const srcRow = sy * w;
+      const dstRow = dy * w;
+      for (let dx = minX; dx <= maxX; dx++) {
+        const sx = Math.floor(sCx + (dx + 0.5 - dCx - offX) * invScX);
+        if (sx < 0 || sx >= w) continue;
+        if (impMask[srcRow + sx] === 1) {
+          if (idMask[dstRow + dx] === 1) inter++;
+          else extra++;
+        }
+      }
+    }
+    const union = totalIdFg + extra;
+    return union > 0 ? inter / union : 0;
+  };
+
+  // Downsample to <= 256px grid for fast coarse-to-fine IoU search
+  const ds = Math.max(1, Math.floor(Math.min(width, height) / 256));
+  const sw = Math.ceil(width / ds);
+  const sh = Math.ceil(height / ds);
+  let smallImpFg = fullImpFg;
+  let smallIdFg = fullIdFg;
+  let totalSmallIdFg = totalFullIdFg;
+
+  if (ds > 1) {
+    smallImpFg = new Uint8Array(sw * sh);
+    smallIdFg = new Uint8Array(sw * sh);
+    totalSmallIdFg = 0;
+    const halfCell = (ds * ds) * 0.5;
+    for (let sy = 0; sy < sh; sy++) {
+      const y0 = sy * ds;
+      const y1 = Math.min(height, y0 + ds);
+      for (let sx = 0; sx < sw; sx++) {
+        const x0 = sx * ds;
+        const x1 = Math.min(width, x0 + ds);
+        let impSum = 0;
+        let idSum = 0;
+        for (let y = y0; y < y1; y++) {
+          const row = y * width;
+          for (let x = x0; x < x1; x++) {
+            impSum += fullImpFg[row + x];
+            idSum += fullIdFg[row + x];
+          }
+        }
+        const idx = sy * sw + sx;
+        if (impSum >= halfCell) smallImpFg[idx] = 1;
+        if (idSum >= halfCell) {
+          smallIdFg[idx] = 1;
+          totalSmallIdFg++;
+        }
+      }
+    }
+  }
+
+  const sSrcCx = srcCx / ds;
+  const sSrcCy = srcCy / ds;
+  const sDstCx = dstCx / ds;
+  const sDstCy = dstCy / ds;
+  const sImpW = importedBox.width / ds;
+  const sImpH = importedBox.height / ds;
+
+  const isAspectAllowed = (scX: number, scY: number) => {
+    const ratio = scX / Math.max(1e-5, scY);
+    return ratio >= 0.93 && ratio <= 1.07;
+  };
+
+  // Seed with uniform bbox scale vs independent bbox scale (if aspect drift is reasonable)
+  let bestScX = uniformScale;
+  let bestScY = uniformScale;
+  let bestOffX = 0;
+  let bestOffY = 0;
+  let bestSmallIoU = evalMaskIoU(
+    smallImpFg, smallIdFg, sw, sh, sSrcCx, sSrcCy, sDstCx, sDstCy,
+    bestScX, bestScY, 0, 0, totalSmallIdFg, sImpW, sImpH
+  );
+
+  if (isAspectAllowed(bboxScaleX, bboxScaleY)) {
+    const indepIoU = evalMaskIoU(
+      smallImpFg, smallIdFg, sw, sh, sSrcCx, sSrcCy, sDstCx, sDstCy,
+      bboxScaleX, bboxScaleY, 0, 0, totalSmallIdFg, sImpW, sImpH
+    );
+    if (indepIoU > bestSmallIoU + 1e-5) {
+      bestScX = bboxScaleX;
+      bestScY = bboxScaleY;
+      bestSmallIoU = indepIoU;
+    }
+  }
+
+  // Seed C: Foreground area + center-of-mass alignment (immune to protruding hair/weapon outlier spikes)
+  if (totalFullIdFg > 0 && totalFullImpFg > 0) {
+    const areaScale = Math.sqrt(totalFullIdFg / totalFullImpFg);
+    const idMassCx = sumIdX / totalFullIdFg;
+    const idMassCy = sumIdY / totalFullIdFg;
+    const impMassCx = sumImpX / totalFullImpFg;
+    const impMassCy = sumImpY / totalFullImpFg;
+    const massOffX = (idMassCx - dstCx - (impMassCx - srcCx) * areaScale) / ds;
+    const massOffY = (idMassCy - dstCy - (impMassCy - srcCy) * areaScale) / ds;
+    const massIoU = evalMaskIoU(
+      smallImpFg, smallIdFg, sw, sh, sSrcCx, sSrcCy, sDstCx, sDstCy,
+      areaScale, areaScale, massOffX, massOffY, totalSmallIdFg, sImpW, sImpH
+    );
+    if (massIoU > bestSmallIoU + 1e-5) {
+      bestScX = areaScale;
+      bestScY = areaScale;
+      bestOffX = Math.round(massOffX);
+      bestOffY = Math.round(massOffY);
+      bestSmallIoU = massIoU;
+    }
+  }
+
+  // Stage 1: Coarse translation sweep on downsampled grid (±4 grid px = ±16px at 1024x1024)
+  if (sw >= 16 && sh >= 16 && totalSmallIdFg > 0) {
+    const baseOx = bestOffX;
+    const baseOy = bestOffY;
+    for (let oy = -4; oy <= 4; oy += 2) {
+      for (let ox = -4; ox <= 4; ox += 2) {
+        if (ox === 0 && oy === 0) continue;
+        const iou = evalMaskIoU(
+          smallImpFg, smallIdFg, sw, sh, sSrcCx, sSrcCy, sDstCx, sDstCy,
+          bestScX, bestScY, baseOx + ox, baseOy + oy, totalSmallIdFg, sImpW, sImpH
+        );
+        if (iou > bestSmallIoU + 1e-5) {
+          bestSmallIoU = iou;
+          bestOffX = baseOx + ox;
+          bestOffY = baseOy + oy;
+        }
+      }
+    }
+
+    // Stage 2: Two rounds of coordinate refinement over (scale, scaleX, scaleY, offX, offY)
+    const scaleSteps = [
+      [0.97, 0.985, 1.015, 1.03],
+      [0.992, 0.996, 1.004, 1.008],
+    ];
+    for (let round = 0; round < scaleSteps.length; round++) {
+      // Uniform scale adjustments
+      for (const mul of scaleSteps[round]) {
+        const candX = bestScX * mul;
+        const candY = bestScY * mul;
+        const iou = evalMaskIoU(
+          smallImpFg, smallIdFg, sw, sh, sSrcCx, sSrcCy, sDstCx, sDstCy,
+          candX, candY, bestOffX, bestOffY, totalSmallIdFg, sImpW, sImpH
+        );
+        if (iou > bestSmallIoU + 1e-5) {
+          bestSmallIoU = iou;
+          bestScX = candX;
+          bestScY = candY;
+        }
+      }
+      // Independent scaleX / scaleY adjustments (bounded aspect ratio)
+      for (const mul of scaleSteps[round]) {
+        const candX = bestScX * mul;
+        if (isAspectAllowed(candX, bestScY)) {
+          const iouX = evalMaskIoU(
+            smallImpFg, smallIdFg, sw, sh, sSrcCx, sSrcCy, sDstCx, sDstCy,
+            candX, bestScY, bestOffX, bestOffY, totalSmallIdFg, sImpW, sImpH
+          );
+          if (iouX > bestSmallIoU + 1e-5) {
+            bestSmallIoU = iouX;
+            bestScX = candX;
+          }
+        }
+        const candY = bestScY * mul;
+        if (isAspectAllowed(bestScX, candY)) {
+          const iouY = evalMaskIoU(
+            smallImpFg, smallIdFg, sw, sh, sSrcCx, sSrcCy, sDstCx, sDstCy,
+            bestScX, candY, bestOffX, bestOffY, totalSmallIdFg, sImpW, sImpH
+          );
+          if (iouY > bestSmallIoU + 1e-5) {
+            bestSmallIoU = iouY;
+            bestScY = candY;
+          }
+        }
+      }
+      // Local 1-grid-pixel translation polish
+      let improved = true;
+      let iters = 0;
+      while (improved && iters < 4) {
+        improved = false;
+        iters++;
+        const curOx = bestOffX;
+        const curOy = bestOffY;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const iou = evalMaskIoU(
+              smallImpFg, smallIdFg, sw, sh, sSrcCx, sSrcCy, sDstCx, sDstCy,
+              bestScX, bestScY, curOx + dx, curOy + dy, totalSmallIdFg, sImpW, sImpH
+            );
+            if (iou > bestSmallIoU + 1e-5) {
+              bestSmallIoU = iou;
+              bestOffX = curOx + dx;
+              bestOffY = curOy + dy;
+              improved = true;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Stage 3: Verify on full resolution against baseline uniform bbox alignment + 1px polish
+  let finalScX = bestScX;
+  let finalScY = bestScY;
+  let finalOffX = bestOffX * ds;
+  let finalOffY = bestOffY * ds;
+
+  const baselineFullIoU = evalMaskIoU(
+    fullImpFg, fullIdFg, width, height, srcCx, srcCy, dstCx, dstCy,
+    uniformScale, uniformScale, 0, 0, totalFullIdFg, importedBox.width, importedBox.height
+  );
+  let bestFullIoU = evalMaskIoU(
+    fullImpFg, fullIdFg, width, height, srcCx, srcCy, dstCx, dstCy,
+    finalScX, finalScY, finalOffX, finalOffY, totalFullIdFg, importedBox.width, importedBox.height
+  );
+  if (baselineFullIoU >= bestFullIoU) {
+    finalScX = uniformScale;
+    finalScY = uniformScale;
+    finalOffX = 0;
+    finalOffY = 0;
+    bestFullIoU = baselineFullIoU;
+  }
+
+  // Full-resolution 1-pixel polish (step 2 then step 1 when ds > 1)
+  if (ds > 1 && totalFullIdFg > 0) {
+    for (const step of [2, 1]) {
+      const dirs: ReadonlyArray<[number, number]> = [
+        [-step, 0],
+        [step, 0],
+        [0, -step],
+        [0, step],
+      ];
+      let moved = true;
+      let guard = 0;
+      while (moved && guard < 3) {
+        moved = false;
+        guard++;
+        const curOx = finalOffX;
+        const curOy = finalOffY;
+        for (const [dx, dy] of dirs) {
+          const iou = evalMaskIoU(
+            fullImpFg, fullIdFg, width, height, srcCx, srcCy, dstCx, dstCy,
+            finalScX, finalScY, curOx + dx, curOy + dy, totalFullIdFg, importedBox.width, importedBox.height
+          );
+          if (iou > bestFullIoU + 1e-5) {
+            bestFullIoU = iou;
+            finalOffX = curOx + dx;
+            finalOffY = curOy + dy;
+            moved = true;
+          }
+        }
+      }
+    }
+  }
+
+  const finalScale = Math.sqrt(finalScX * finalScY);
+  const translateX = dstCx + finalOffX - srcCx * finalScX;
+  const translateY = dstCy + finalOffY - srcCy * finalScY;
+
+  if (
+    Math.abs(finalScX - 1) < 1e-6 &&
+    Math.abs(finalScY - 1) < 1e-6 &&
+    Math.abs(translateX) < 1e-6 &&
+    Math.abs(translateY) < 1e-6
+  ) {
+    return {
+      rgba: new Uint8ClampedArray(importedRgba),
+      backgroundRgb: bg,
+      importedBox,
+      renderedBox,
+      scale: 1,
+      scaleX: 1,
+      scaleY: 1,
+      translateX: 0,
+      translateY: 0,
+      applied: false,
+    };
+  }
+
+  const invScaleX = 1 / finalScX;
+  const invScaleY = 1 / finalScY;
   const out = new Uint8ClampedArray(width * height * 4);
   for (let dy = 0; dy < height; dy++) {
-    const sy = Math.floor(srcCy + (dy + 0.5 - dstCy) * invScale);
+    const sy = Math.floor(srcCy + (dy + 0.5 - dstCy - finalOffY) * invScaleY);
     const dstRow = dy * width;
     if (sy < 0 || sy >= height) {
       for (let dx = 0; dx < width; dx++) {
@@ -1030,7 +1387,7 @@ export function alignImportedImageToSilhouette(
     }
     const srcRow = sy * width;
     for (let dx = 0; dx < width; dx++) {
-      const sx = Math.floor(srcCx + (dx + 0.5 - dstCx) * invScale);
+      const sx = Math.floor(srcCx + (dx + 0.5 - dstCx - finalOffX) * invScaleX);
       const dOff = (dstRow + dx) * 4;
       if (sx < 0 || sx >= width) {
         out[dOff] = bg[0];
@@ -1052,7 +1409,9 @@ export function alignImportedImageToSilhouette(
     backgroundRgb: bg,
     importedBox,
     renderedBox,
-    scale,
+    scale: finalScale,
+    scaleX: finalScX,
+    scaleY: finalScY,
     translateX,
     translateY,
     applied: true,

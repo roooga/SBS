@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { MeshBVH } from 'three-mesh-bvh';
-import { MeshTopology, quantizeVertexKey } from './meshUtils';
+import {
+  analyzeTopology,
+  computePerTriangleNormals,
+  MeshTopology,
+  quantizeVertexKey,
+} from './meshUtils';
 import { EditableMeshData, ToolheadId } from '../types/studio';
 
 export interface BorderStroke {
@@ -2052,5 +2057,378 @@ export function cutMeshAlongSmoothContours(
     openMask: hasOpen ? new Uint8Array(newOpenMaskFlags) : null,
     cutSegments: finalSegs.length >= 6 ? new Float32Array(finalSegs) : null,
     regionCount,
+  };
+}
+
+export interface SmoothSeamCutResult {
+  mesh: EditableMeshData;
+  changed: boolean;
+  despeckledTriangles: number;
+  seamTrianglesBefore: number;
+  seamTrianglesAfter: number;
+  cutEdgesCount: number;
+}
+
+/**
+ * Despeckles stray colour islands / crumbs by true physical surface area (mm²) and runs
+ * crease-aware majority-vote seam smoothing over existing mesh triangles without subdividing
+ * or altering the triangle count.
+ */
+export function smoothSeamCutAndDespeckle(
+  mesh: EditableMeshData,
+  options?: {
+    smoothPasses?: number;
+    maxIslandTriangles?: number;
+    maxIslandAreaMm2?: number;
+    creaseAngleDeg?: number;
+    bandMm?: number;
+    topology?: MeshTopology;
+    regionMask?: Uint8Array | null;
+    expandSlot?: ToolheadId | null;
+    expandBoost?: number;
+  }
+): SmoothSeamCutResult {
+  const triCount = Math.floor(mesh.positions.length / 9);
+  if (triCount === 0) {
+    return {
+      mesh,
+      changed: false,
+      despeckledTriangles: 0,
+      seamTrianglesBefore: 0,
+      seamTrianglesAfter: 0,
+      cutEdgesCount: 0,
+    };
+  }
+
+  const pos = mesh.positions;
+  const initSlots = new Uint8Array(triCount);
+  const srcSlotArr =
+    mesh.triangleSlot && mesh.triangleSlot.length === triCount ? mesh.triangleSlot : null;
+  for (let t = 0; t < triCount; t++) {
+    const rs = srcSlotArr && srcSlotArr[t] >= 0 && srcSlotArr[t] <= 3
+      ? srcSlotArr[t]
+      : (mesh.faceToolheads[t] ?? 0);
+    initSlots[t] = rs >= 0 && rs <= 3 ? rs : 0;
+  }
+
+  const topo = options?.topology ?? analyzeTopology(pos);
+  const nbsFlat = topo.triNeighborsFlat;
+  const extraNbs = topo.extraNeighbors;
+  const normals = computePerTriangleNormals(pos);
+
+  const countSeams = (slotBuf: Uint8Array, triAdjFlat: Int32Array, count: number): number => {
+    let seams = 0;
+    for (let t = 0; t < count; t++) {
+      const s = slotBuf[t];
+      const b = t * 3;
+      if (
+        (triAdjFlat[b] !== -1 && slotBuf[triAdjFlat[b]] !== s) ||
+        (triAdjFlat[b + 1] !== -1 && slotBuf[triAdjFlat[b + 1]] !== s) ||
+        (triAdjFlat[b + 2] !== -1 && slotBuf[triAdjFlat[b + 2]] !== s)
+      ) {
+        seams++;
+      }
+    }
+    return seams;
+  };
+
+  const seamTrianglesBefore = countSeams(initSlots, nbsFlat, triCount);
+  if (seamTrianglesBefore === 0) {
+    return {
+      mesh,
+      changed: false,
+      despeckledTriangles: 0,
+      seamTrianglesBefore: 0,
+      seamTrianglesAfter: 0,
+      cutEdgesCount: 0,
+    };
+  }
+
+  // Compute true per-triangle physical surface area (mm²) for density-independent despeckling
+  const triAreas = new Float32Array(triCount);
+  for (let t = 0; t < triCount; t++) {
+    const p9 = t * 9;
+    const ax = pos[p9], ay = pos[p9 + 1], az = pos[p9 + 2];
+    const ux = pos[p9 + 3] - ax, uy = pos[p9 + 4] - ay, uz = pos[p9 + 5] - az;
+    const vx = pos[p9 + 6] - ax, vy = pos[p9 + 7] - ay, vz = pos[p9 + 8] - az;
+    const cx = uy * vz - uz * vy;
+    const cy = uz * vx - ux * vz;
+    const cz = ux * vy - uy * vx;
+    triAreas[t] = 0.5 * Math.hypot(cx, cy, cz);
+  }
+
+  const maxEnclosedAreaMm2 = Math.max(0.02, options?.maxIslandAreaMm2 ?? 0.15);
+  const maxCrumbAreaMm2 = maxEnclosedAreaMm2 * 0.53;
+  const maxIslandTriCap = options?.maxIslandTriangles ?? 12;
+  const creaseAngleDeg = Math.max(5, Math.min(175, options?.creaseAngleDeg ?? 55));
+  const creaseCos = Math.cos((creaseAngleDeg * Math.PI) / 180);
+
+  const effSlots = new Uint8Array(initSlots);
+  const regionMask =
+    options?.regionMask && options.regionMask.length === triCount ? options.regionMask : null;
+  const expandSlot =
+    options?.expandSlot !== undefined &&
+    options.expandSlot !== null &&
+    options.expandSlot >= 0 &&
+    options.expandSlot <= 3
+      ? options.expandSlot
+      : -1;
+
+  // 1) Despeckle Phase A: Absorb micro-islands by true physical area (mm²) while respecting raised 3D creases
+  const absorbSmallIslands = (
+    maxAreaMm2: number,
+    maxTriCap: number,
+    requireEnclosed: boolean
+  ) => {
+    const visited = new Uint8Array(triCount);
+    const compQueue: number[] = [];
+    const votes = new Float64Array(4);
+    for (let t = 0; t < triCount; t++) {
+      if (visited[t] || (regionMask && regionMask[t] === 0)) continue;
+      const curSlot = effSlots[t];
+      visited[t] = 1;
+      compQueue.length = 0;
+      compQueue.push(t);
+      let compArea = triAreas[t];
+      let head = 0;
+      let abortedLarge = compArea > maxAreaMm2;
+      while (head < compQueue.length) {
+        const curr = compQueue[head++];
+        const b = curr * 3;
+        for (let k = 0; k < 3; k++) {
+          const nb = nbsFlat[b + k];
+          if (nb !== -1 && !visited[nb] && effSlots[nb] === curSlot) {
+            if (regionMask && regionMask[nb] === 0) {
+              abortedLarge = true;
+              continue;
+            }
+            visited[nb] = 1;
+            compQueue.push(nb);
+            compArea += triAreas[nb];
+            if (compQueue.length > maxTriCap || compArea > maxAreaMm2) abortedLarge = true;
+          }
+        }
+        if (extraNbs) {
+          const ex = extraNbs.get(curr);
+          if (ex) {
+            for (let k = 0; k < ex.length; k++) {
+              const nb = ex[k];
+              if (!visited[nb] && effSlots[nb] === curSlot) {
+                if (regionMask && regionMask[nb] === 0) {
+                  abortedLarge = true;
+                  continue;
+                }
+                visited[nb] = 1;
+                compQueue.push(nb);
+                compArea += triAreas[nb];
+                if (compQueue.length > maxTriCap || compArea > maxAreaMm2) abortedLarge = true;
+              }
+            }
+          }
+        }
+      }
+      if (abortedLarge || compQueue.length > maxTriCap || compArea > maxAreaMm2) continue;
+
+      votes.fill(0);
+      let distinctOthers = 0;
+      let smoothBoundaryEdges = 0;
+      for (let i = 0; i < compQueue.length; i++) {
+        const curr = compQueue[i];
+        const b = curr * 3;
+        const cnx = normals[b];
+        const cny = normals[b + 1];
+        const cnz = normals[b + 2];
+        for (let k = 0; k < 3; k++) {
+          const nb = nbsFlat[b + k];
+          if (nb === -1) continue;
+          const ns = effSlots[nb];
+          if (ns === curSlot) continue;
+          if (votes[ns] === 0) distinctOthers++;
+          const nbB = nb * 3;
+          const dot = cnx * normals[nbB] + cny * normals[nbB + 1] + cnz * normals[nbB + 2];
+          if (dot >= creaseCos) {
+            smoothBoundaryEdges++;
+            votes[ns] += 1.0 + dot;
+          } else {
+            votes[ns] += 0.15 * Math.max(0.05, 1.0 + dot);
+          }
+        }
+      }
+      if (distinctOthers === 0) continue;
+      // Preserve distinct raised 3D features (e.g. buttons/studs bounded entirely by sharp creases)
+      if (smoothBoundaryEdges === 0 && compArea > 0.15 && compQueue.length > 1) continue;
+      if (expandSlot !== -1 && curSlot === expandSlot && compQueue.length > 3) continue;
+      if (requireEnclosed && distinctOthers !== 1 && compQueue.length > 2) continue;
+      if (expandSlot !== -1 && votes[expandSlot] > 0) {
+        votes[expandSlot] *= 1.35;
+      }
+      let bestSlot = curSlot;
+      let bestScore = -1;
+      for (let s = 0; s < 4; s++) {
+        if (s !== curSlot && votes[s] > bestScore) {
+          bestScore = votes[s];
+          bestSlot = s;
+        }
+      }
+      if (bestSlot !== curSlot) {
+        for (let i = 0; i < compQueue.length; i++) {
+          effSlots[compQueue[i]] = bestSlot;
+        }
+      }
+    }
+  };
+
+  absorbSmallIslands(maxEnclosedAreaMm2, maxIslandTriCap, true);
+  absorbSmallIslands(maxCrumbAreaMm2, Math.min(maxIslandTriCap, 8), false);
+
+  // 2) Despeckle Phase B: crease-aware majority smoothing (4 simultaneous + 2 in-place Gauss-Seidel passes)
+  const nextBuf = new Uint8Array(triCount);
+  const allCounts = new Int32Array(4);
+  const smoothCounts = new Int32Array(4);
+  const allDots = new Float64Array(4);
+  const smoothDots = new Float64Array(4);
+  const totalPasses = options?.smoothPasses ?? 6;
+  const inPlaceStart = Math.max(2, totalPasses - 2);
+  for (let pass = 0; pass < totalPasses; pass++) {
+    const inPlace = pass >= inPlaceStart;
+    if (!inPlace) nextBuf.set(effSlots);
+    let flipped = false;
+    for (let t = 0; t < triCount; t++) {
+      if (regionMask && regionMask[t] === 0) continue;
+      const cur = effSlots[t];
+      const b = t * 3;
+      const nb0 = nbsFlat[b];
+      const nb1 = nbsFlat[b + 1];
+      const nb2 = nbsFlat[b + 2];
+      const d0 = nb0 !== -1 && effSlots[nb0] !== cur;
+      const d1 = nb1 !== -1 && effSlots[nb1] !== cur;
+      const d2 = nb2 !== -1 && effSlots[nb2] !== cur;
+      if (!d0 && !d1 && !d2) continue;
+
+      allCounts.fill(0);
+      smoothCounts.fill(0);
+      allDots.fill(0);
+      smoothDots.fill(0);
+      const nx = normals[b], ny = normals[b + 1], nz = normals[b + 2];
+      let totalNbs = 0;
+      for (let k = 0; k < 3; k++) {
+        const nb = nbsFlat[b + k];
+        if (nb === -1) continue;
+        totalNbs++;
+        const ns = effSlots[nb];
+        const nbB = nb * 3;
+        const dot = nx * normals[nbB] + ny * normals[nbB + 1] + nz * normals[nbB + 2];
+        const w = Math.max(0.05, 1.0 + dot);
+        allCounts[ns]++;
+        allDots[ns] += w;
+        if (dot >= creaseCos) {
+          smoothCounts[ns]++;
+          smoothDots[ns] += w;
+        }
+      }
+
+      // Case 1: Completely isolated 1-triangle speck (0 same-slot edge neighbours) -> always absorb
+      let targetSlot = cur;
+      if (allCounts[cur] === 0 && totalNbs > 0) {
+        let bestS = cur;
+        let bestSmooth = -1;
+        let bestAll = -1;
+        let bestDot = -1;
+        for (let s = 0; s < 4; s++) {
+          if (s === cur || allCounts[s] === 0) continue;
+          const sc = smoothCounts[s];
+          const ac = allCounts[s];
+          const dsScore = sc > 0 ? smoothDots[s] : allDots[s];
+          if (
+            sc > bestSmooth ||
+            (sc === bestSmooth && ac > bestAll) ||
+            (sc === bestSmooth && ac === bestAll && dsScore > bestDot)
+          ) {
+            bestSmooth = sc;
+            bestAll = ac;
+            bestDot = dsScore;
+            bestS = s;
+          }
+        }
+        targetSlot = bestS;
+      } else {
+        // Case 2: Crease-aware majority vote across smooth (non-crease) neighbours only
+        let bestOther = cur;
+        let bestCnt = 0;
+        let bestDot = -1;
+        for (let s = 0; s < 4; s++) {
+          if (s === cur || smoothCounts[s] === 0) continue;
+          const prefersExpand = expandSlot !== -1 && s === expandSlot && smoothCounts[s] === bestCnt;
+          if (
+            smoothCounts[s] > bestCnt ||
+            prefersExpand ||
+            (smoothCounts[s] === bestCnt && bestOther !== expandSlot && smoothDots[s] > bestDot)
+          ) {
+            bestCnt = smoothCounts[s];
+            bestDot = smoothDots[s];
+            bestOther = s;
+          }
+        }
+        if (
+          bestOther !== cur &&
+          (bestCnt >= 2 ||
+            (expandSlot !== -1 &&
+              bestOther === expandSlot &&
+              smoothCounts[cur] <= 1 &&
+              smoothCounts[expandSlot] >= 1))
+        ) {
+          targetSlot = bestOther;
+        }
+      }
+
+      if (targetSlot !== cur) {
+        if (inPlace) effSlots[t] = targetSlot;
+        else nextBuf[t] = targetSlot;
+        flipped = true;
+      }
+    }
+    if (!inPlace) effSlots.set(nextBuf);
+    if (!flipped) break;
+  }
+
+  absorbSmallIslands(maxEnclosedAreaMm2, maxIslandTriCap, true);
+  absorbSmallIslands(maxCrumbAreaMm2 * 0.75, Math.min(maxIslandTriCap, 16), false);
+
+  let despeckledTriangles = 0;
+  for (let t = 0; t < triCount; t++) {
+    if (effSlots[t] !== initSlots[t]) despeckledTriangles++;
+  }
+
+  if (despeckledTriangles === 0) {
+    return {
+      mesh,
+      changed: false,
+      despeckledTriangles: 0,
+      seamTrianglesBefore,
+      seamTrianglesAfter: seamTrianglesBefore,
+      cutEdgesCount: 0,
+    };
+  }
+
+  const seamTrianglesAfter = countSeams(effSlots, nbsFlat, triCount);
+  const nextFaceToolheads = new Uint8Array(effSlots);
+  const nextMesh: EditableMeshData = {
+    name: mesh.name,
+    positions: mesh.positions,
+    faceToolheads: nextFaceToolheads,
+    originalToolheads: mesh.originalToolheads ? new Uint8Array(mesh.originalToolheads) : undefined,
+    faceParts: mesh.faceParts ? new Uint32Array(mesh.faceParts) : undefined,
+    facePartNames: mesh.facePartNames ? { ...mesh.facePartNames } : undefined,
+    triangleSlot: new Int8Array(effSlots),
+    triangleManual: mesh.triangleManual ? new Uint8Array(mesh.triangleManual) : undefined,
+  };
+
+  return {
+    mesh: nextMesh,
+    changed: true,
+    despeckledTriangles,
+    seamTrianglesBefore,
+    seamTrianglesAfter,
+    cutEdgesCount: 0,
   };
 }

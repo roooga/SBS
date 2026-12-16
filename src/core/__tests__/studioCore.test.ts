@@ -40,6 +40,7 @@ import {
   smoothGeometricSpline3D,
   smoothPolyline3D,
   stampBorderRibbon,
+  smoothSeamCutAndDespeckle,
   traceSurfaceBorderPath,
   trimOverlappingStrokeEnds,
 } from '../partBoundaryEngine';
@@ -4774,5 +4775,326 @@ describe('Smart Fill By Angle Cursor Area Selection', () => {
         expect(progressEvents[i].percent).toBeGreaterThanOrEqual(progressEvents[i - 1].percent);
       }
     }
+  });
+
+  it('smoothSeamCutAndDespeckle removes isolated specks and saw-tooth spikes while preserving exact triangle count', () => {
+    // Build a 12x12 triangulated grid (288 triangles) split into left slot 0 and right slot 1
+    // with a jagged saw-tooth step + an isolated single-triangle speck inside slot 0.
+    const cols = 12;
+    const rows = 12;
+    const posList: number[] = [];
+    const thList: number[] = [];
+    const manList: number[] = [];
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const x0 = c;
+        const y0 = r;
+        const x1 = c + 1;
+        const y1 = r + 1;
+        // Two triangles per quad
+        posList.push(x0, y0, 0, x1, y0, 0, x1, y1, 0);
+        posList.push(x0, y0, 0, x1, y1, 0, x0, y1, 0);
+        const s = c >= 6 ? 1 : 0;
+        thList.push(s, s);
+        manList.push(0, 0);
+      }
+    }
+    // Inject jagged saw-tooth steps along column 5/6 boundary + isolated speck at (2, 5)
+    for (let r = 2; r < 10; r += 2) {
+      const triJaggedA = (r * cols + 5) * 2;
+      const triJaggedB = (r * cols + 6) * 2 + 1;
+      thList[triJaggedA] = 1;
+      thList[triJaggedB] = 0;
+    }
+    const speckTri = (5 * cols + 2) * 2;
+    thList[speckTri] = 1;
+    manList[speckTri] = 1;
+
+    const mesh = {
+      name: 'SeamGrid',
+      positions: new Float32Array(posList),
+      faceToolheads: new Uint8Array(thList),
+      triangleSlot: new Int8Array(thList),
+      triangleManual: new Uint8Array(manList),
+    };
+
+    const res = smoothSeamCutAndDespeckle(mesh, { bandMm: 2.0 });
+    expect(res.changed).toBe(true);
+    expect(res.despeckledTriangles).toBeGreaterThanOrEqual(5);
+    expect(res.cutEdgesCount).toBe(0);
+
+    const outTris = res.mesh.faceToolheads.length;
+    expect(outTris).toBe(thList.length);
+    expect(res.mesh.triangleSlot?.length).toBe(outTris);
+    expect(res.mesh.triangleManual?.length).toBe(outTris);
+
+    // Check watertight single-shell topology and zero isolated triple-mismatch specks
+    const topo = analyzeTopology(res.mesh.positions);
+    expect(topo.shellCount).toBe(1);
+    let doubleSpikes = 0;
+    let tripleSpecks = 0;
+    for (let t = 0; t < outTris; t++) {
+      const s = res.mesh.faceToolheads[t];
+      let diff = 0;
+      for (let k = 0; k < 3; k++) {
+        const nb = topo.triNeighborsFlat[t * 3 + k];
+        if (nb !== -1 && res.mesh.faceToolheads[nb] !== s) diff++;
+      }
+      if (diff === 2) doubleSpikes++;
+      if (diff === 3) tripleSpecks++;
+    }
+    expect(tripleSpecks).toBe(0);
+    expect(doubleSpikes).toBe(0);
+
+    // Solid single-color mesh returns changed: false
+    const solidRes = smoothSeamCutAndDespeckle({
+      name: 'SolidGrid',
+      positions: new Float32Array(posList),
+      faceToolheads: new Uint8Array(thList.length).fill(0),
+    });
+    expect(solidRes.changed).toBe(false);
+
+    // Region-masked smoothing modifies only triangles inside regionMask while leaving outside untouched
+    const topHalfMask = new Uint8Array(thList.length);
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        if (r >= 6) {
+          topHalfMask[(r * cols + c) * 2] = 1;
+          topHalfMask[(r * cols + c) * 2 + 1] = 1;
+        }
+      }
+    }
+    const maskedRes = smoothSeamCutAndDespeckle(mesh, {
+      bandMm: 2.0,
+      regionMask: topHalfMask,
+    });
+    expect(maskedRes.changed).toBe(true);
+    // The isolated speck at row=5, col=2 is OUTSIDE topHalfMask (r < 6), so it stays slot 1
+    expect(maskedRes.mesh.faceToolheads[speckTri]).toBe(1);
+    const maskedTopo = analyzeTopology(maskedRes.mesh.positions);
+    expect(maskedTopo.shellCount).toBe(1);
+
+    // Expanding a chosen slot increases that slot's surface area across the seam
+    const computeSlot1Area = (m: typeof maskedRes.mesh) => {
+      let area = 0;
+      const n = m.faceToolheads.length;
+      for (let t = 0; t < n; t++) {
+        if (m.faceToolheads[t] !== 1) continue;
+        const o = t * 9;
+        const ax = m.positions[o + 3] - m.positions[o], ay = m.positions[o + 4] - m.positions[o + 1], az = m.positions[o + 5] - m.positions[o + 2];
+        const bx = m.positions[o + 6] - m.positions[o], by = m.positions[o + 7] - m.positions[o + 1], bz = m.positions[o + 8] - m.positions[o + 2];
+        area += 0.5 * Math.hypot(ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx);
+      }
+      return area;
+    };
+    const exp1Res = smoothSeamCutAndDespeckle(mesh, {
+      bandMm: 2.0,
+      expandSlot: 1,
+      expandBoost: 2.4,
+    });
+    const exp0Res = smoothSeamCutAndDespeckle(mesh, {
+      bandMm: 2.0,
+      expandSlot: 0,
+      expandBoost: 2.4,
+    });
+    expect(computeSlot1Area(exp1Res.mesh)).toBeGreaterThanOrEqual(computeSlot1Area(exp0Res.mesh));
+  });
+
+  it('alignImportedImageToSilhouette refines (dx, dy, scaleX, scaleY) by IoU even when an outlier spike shifts the bbox', () => {
+    const W = 128;
+    const H = 128;
+    const idBuf = new Uint32Array(W * H);
+    // Rendered silhouette: solid 50x60 body centered at (64, 64)
+    for (let y = 34; y < 94; y++) {
+      for (let x = 39; x < 89; x++) {
+        idBuf[y * W + x] = 1;
+      }
+    }
+
+    // Imported image: same body shifted (+3, -2) with slight 4% horizontal stretch + a 14px protruding spike at top-right
+    // (a spike shifts the bounding box center and scale dramatically, hurting naive bbox-only alignment)
+    const rgba = new Uint8ClampedArray(W * H * 4);
+    for (let p = 0; p < W * H; p++) {
+      rgba[p * 4] = 128;
+      rgba[p * 4 + 1] = 128;
+      rgba[p * 4 + 2] = 128;
+      rgba[p * 4 + 3] = 255;
+    }
+    const paint = (x: number, y: number, r: number, g: number, b: number) => {
+      if (x < 0 || x >= W || y < 0 || y >= H) return;
+      const o = (y * W + x) * 4;
+      rgba[o] = r; rgba[o + 1] = g; rgba[o + 2] = b; rgba[o + 3] = 255;
+    };
+    for (let y = 32; y < 92; y++) {
+      for (let x = 41; x < 93; x++) {
+        paint(x, y, 240, 120, 40);
+      }
+    }
+    // Thin 2px-wide outlier spike extending 14px above top-right (shifts bbox height by +14px)
+    for (let y = 18; y < 32; y++) {
+      paint(91, y, 240, 120, 40);
+      paint(92, y, 240, 120, 40);
+    }
+
+    const aligned = alignImportedImageToSilhouette(rgba, W, H, idBuf);
+    const reg = computeRegistrationIoU(aligned.rgba, idBuf, aligned.backgroundRgb);
+    expect(aligned.applied).toBe(true);
+    expect(reg.iou).toBeGreaterThan(0.95);
+
+    // Verify nearest-neighbor preserved exact RGB bytes (zero interpolated colors)
+    for (let p = 0; p < W * H; p++) {
+      const r = aligned.rgba[p * 4];
+      const g = aligned.rgba[p * 4 + 1];
+      const b = aligned.rgba[p * 4 + 2];
+      const isBg = r === 128 && g === 128 && b === 128;
+      const isFg = r === 240 && g === 120 && b === 40;
+      expect(isBg || isFg).toBe(true);
+    }
+  });
+
+  it('smoothSeamCutAndDespeckle preserves sharp 90-deg creases and filters islands by true mm2 physical area', () => {
+    // 1. Sharp 90-degree raised top cap (slot 1, z=1) with vertical walls (slot 0) on two edges:
+    // A corner triangle of the top cap shares 2 edges with 90-deg side walls (slot 0) and 1 coplanar edge (slot 1).
+    // Crease-aware smoothing must keep it slot 1 (no bleed across the 90-deg crease).
+    const pos: number[] = [];
+    const th: number[] = [];
+    const pushT = (
+      ax: number, ay: number, az: number,
+      bx: number, by: number, bz: number,
+      cx: number, cy: number, cz: number,
+      slot: number
+    ) => {
+      pos.push(ax, ay, az, bx, by, bz, cx, cy, cz);
+      th.push(slot);
+    };
+    // Top cap 4x4 mm (2 large triangles, 8 mm² each -> well above 0.9 mm², slot 1)
+    pushT(0, 0, 1, 4, 0, 1, 4, 4, 1, 1); // tri 0: shares (0,0)-(4,0) and (4,0)-(4,4) with 90-deg walls!
+    pushT(0, 0, 1, 4, 4, 1, 0, 4, 1, 1); // tri 1: coplanar neighbor of tri 0
+    // Vertical wall along y=0 (normal 0,-1,0, slot 0)
+    pushT(0, 0, 0, 4, 0, 0, 4, 0, 1, 0);
+    pushT(0, 0, 0, 4, 0, 1, 0, 0, 1, 0);
+    // Vertical wall along x=4 (normal 1,0,0, slot 0)
+    pushT(4, 0, 0, 4, 4, 0, 4, 4, 1, 0);
+    pushT(4, 0, 0, 4, 4, 1, 4, 0, 1, 0);
+
+    const creaseRes = smoothSeamCutAndDespeckle({
+      name: 'CreaseStep',
+      positions: new Float32Array(pos),
+      faceToolheads: new Uint8Array(th),
+    });
+    expect(creaseRes.mesh.faceToolheads[0]).toBe(1);
+    expect(creaseRes.mesh.faceToolheads[1]).toBe(1);
+
+    // 2. True mm² physical area test: on a flat 6x6 grid with a 2x2-quad (8-triangle) center island,
+    // a fine intentional detail like a fishnet square (0.4 mm cell -> 0.64 mm² > 0.15 mm²) is preserved,
+    // whereas an unprintable micro-speck (0.15 mm cell -> 0.09 mm² < 0.15 mm²) is absorbed!
+    const buildGridWithCenterBlock = (cellSize: number) => {
+      const pList: number[] = [];
+      const tList: number[] = [];
+      for (let r = 0; r < 6; r++) {
+        for (let c = 0; c < 6; c++) {
+          const x0 = c * cellSize, y0 = r * cellSize;
+          const x1 = (c + 1) * cellSize, y1 = (r + 1) * cellSize;
+          pList.push(x0, y0, 0, x1, y0, 0, x1, y1, 0);
+          pList.push(x0, y0, 0, x1, y1, 0, x0, y1, 0);
+          const isCenter = r >= 2 && r <= 3 && c >= 2 && c <= 3;
+          tList.push(isCenter ? 1 : 0, isCenter ? 1 : 0);
+        }
+      }
+      return {
+        mesh: {
+          name: `Grid_${cellSize}`,
+          positions: new Float32Array(pList),
+          faceToolheads: new Uint8Array(tList),
+        },
+        centerIdx: (2 * 6 + 2) * 2 + 1,
+      };
+    };
+
+    const fineDetailGrid = buildGridWithCenterBlock(0.4); // 0.64 mm² center island (8 tris, e.g. fishnet square)
+    const fineDetailRes = smoothSeamCutAndDespeckle(fineDetailGrid.mesh);
+    expect(fineDetailRes.mesh.faceToolheads[fineDetailGrid.centerIdx]).toBe(1);
+
+    const tinyGrid = buildGridWithCenterBlock(0.15); // 0.09 mm² micro-speck (8 tris)
+    const tinyRes = smoothSeamCutAndDespeckle(tinyGrid.mesh);
+    expect(tinyRes.mesh.faceToolheads[tinyGrid.centerIdx]).toBe(0);
+  });
+
+  it('histogram-seeded cluster discovery is invariant to triangle order and resists leading edge-blend drift', () => {
+    // Construct a mesh with 4 real colours plus 2 leading anti-aliased edge-blend triangles
+    // situated near the boundary between red (#A0192A) and orange (#CB6F07).
+    const samples: Array<[number, number, number]> = [];
+    // Rare edge-blend samples placed first (would poison naive sequential seeding)
+    samples.push([175, 58, 25], [176, 56, 26]);
+    // 4 real solid colour populations (including a small ~8% red accent)
+    for (let i = 0; i < 200; i++) samples.push([235, 235, 235]); // white
+    for (let i = 0; i < 150; i++) samples.push([35, 38, 45]);    // navy/black
+    for (let i = 0; i < 100; i++) samples.push([203, 111, 7]);   // orange #CB6F07
+    for (let i = 0; i < 40; i++) samples.push([160, 25, 42]);    // red #A0192A
+
+    const buildMeshForOrder = (ordered: Array<[number, number, number]>) => {
+      const n = ordered.length;
+      const positions = new Float32Array(n * 9);
+      const filledColors = new Float32Array(n * 3);
+      const triStatus = new Uint8Array(n).fill(1);
+      const rawAssigned = new Uint8Array(n).fill(1);
+      const sampleCounts = new Uint32Array(n).fill(1);
+      for (let t = 0; t < n; t++) {
+        // Place triangles in a row of 1x1 mm right triangles
+        const x = t * 1.0;
+        positions[t * 9 + 0] = x;
+        positions[t * 9 + 1] = 0;
+        positions[t * 9 + 2] = 0;
+        positions[t * 9 + 3] = x + 1;
+        positions[t * 9 + 4] = 0;
+        positions[t * 9 + 5] = 0;
+        positions[t * 9 + 6] = x;
+        positions[t * 9 + 7] = 1;
+        positions[t * 9 + 8] = 0;
+        filledColors[t * 3 + 0] = ordered[t][0];
+        filledColors[t * 3 + 1] = ordered[t][1];
+        filledColors[t * 3 + 2] = ordered[t][2];
+      }
+      return reduceMeshAlbedoColorsFromBuffers(
+        positions,
+        filledColors,
+        triStatus,
+        undefined,
+        null,
+        sampleCounts,
+        rawAssigned,
+        null,
+        10,
+        4
+      );
+    };
+
+    const resForward = buildMeshForOrder(samples);
+    const resReversed = buildMeshForOrder([...samples].reverse());
+
+    // Exact order invariance: identical hexes and identical cluster count regardless of triangle order
+    const forwardHexes = resForward.clusters.map((c) => c.hex);
+    const reversedHexes = resReversed.clusters.map((c) => c.hex);
+    expect(forwardHexes).toEqual(reversedHexes);
+    expect(forwardHexes.length).toBe(4);
+    // Both red (#A0192A) and orange (#CB6F07) remain distinct and un-drifted (within 3 RGB units)
+    const hasRed = resForward.clusters.some(
+      (c) =>
+        Math.max(
+          Math.abs(c.centroidRgb[0] - 160),
+          Math.abs(c.centroidRgb[1] - 25),
+          Math.abs(c.centroidRgb[2] - 42)
+        ) <= 3
+    );
+    const hasOrange = resForward.clusters.some(
+      (c) =>
+        Math.max(
+          Math.abs(c.centroidRgb[0] - 203),
+          Math.abs(c.centroidRgb[1] - 111),
+          Math.abs(c.centroidRgb[2] - 7)
+        ) <= 3
+    );
+    expect(hasRed).toBe(true);
+    expect(hasOrange).toBe(true);
   });
 });

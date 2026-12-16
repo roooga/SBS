@@ -23,6 +23,7 @@ import {
   Redo2,
   Shuffle,
   Sparkles,
+  Spline,
   Trash2,
   Undo2,
   Upload,
@@ -55,6 +56,7 @@ import {
 } from './core/meshUtils';
 import { parseOBJ } from './core/objIO';
 import { applyAxisRangePaint, generateDefaultRangeBands } from './core/paintEngine';
+import { smoothSeamCutAndDespeckle } from './core/partBoundaryEngine';
 import {
   applyPrintableTexturePaint,
   buildCustomTextureTileFromImage,
@@ -835,6 +837,7 @@ export function App() {
     useState<Imported3MFPrintSettings | null>(null);
   const [importingName, setImportingName] = useState<string | null>(null);
   const [importProgress, setImportProgress] = useState<{ percent: number; stage: string } | null>(null);
+  const [smoothBusy, setSmoothBusy] = useState(false);
   const [toast, setToast] = useState<string>('Ready — Snapmaker U1 4-Toolhead Workspace');
 
   const stats = useMemo(
@@ -1272,6 +1275,30 @@ export function App() {
     [pushColoursToMesh, showToast]
   );
 
+  const syncFrozenBuffersFromSlots = useCallback(
+    (slotsArr: ArrayLike<number>, fallbackFaces: Uint8Array, triCount: number) => {
+      const nextFrozen = new Uint8Array(triCount * 3);
+      const nextFrozenHas = new Uint8Array(triCount);
+      const slotBytes = toolheadsRef.current.map((t) => parseHexBytes(t.color));
+      for (let t = 0; t < triCount; t++) {
+        const s = slotsArr[t];
+        const slotIdx = s >= 0 && s <= 3 ? s : fallbackFaces[t] ?? 0;
+        const rgb = slotBytes[slotIdx] ?? slotBytes[0];
+        if (rgb) {
+          const fo = t * 3;
+          nextFrozen[fo] = rgb[0];
+          nextFrozen[fo + 1] = rgb[1];
+          nextFrozen[fo + 2] = rgb[2];
+          nextFrozenHas[t] = 1;
+        }
+      }
+      frozenTriColorsRef.current = nextFrozen;
+      frozenTriHasColorRef.current = nextFrozenHas;
+      setFrozenColorRevision((r) => r + 1);
+    },
+    []
+  );
+
   const commitState = useCallback(
     (nextMesh: EditableMeshData, label: string) => {
       const prevTriCount = Math.floor(meshData.positions.length / 9);
@@ -1454,6 +1481,13 @@ export function App() {
           manualEntries: curManualEntries,
         },
       ]);
+      if (projectionFrozenRef.current) {
+        syncFrozenBuffersFromSlots(
+          last.slots,
+          last.mesh.faceToolheads,
+          Math.floor(last.mesh.positions.length / 9)
+        );
+      }
       pendingSlotSyncRef.current = {
         slots: new Int8Array(last.slots),
         manual: new Uint8Array(last.manual),
@@ -1530,6 +1564,13 @@ export function App() {
           manualEntries: curManualEntries,
         },
       ]);
+      if (projectionFrozenRef.current) {
+        syncFrozenBuffersFromSlots(
+          next.slots,
+          next.mesh.faceToolheads,
+          Math.floor(next.mesh.positions.length / 9)
+        );
+      }
       pendingSlotSyncRef.current = {
         slots: new Int8Array(next.slots),
         manual: new Uint8Array(next.manual),
@@ -1664,10 +1705,30 @@ export function App() {
       }
 
       const triCount = Math.floor(imported.positions.length / 9);
-      reportProgress(58, `Preparing scene (${triCount.toLocaleString()} triangles)...`);
+      reportProgress(64, 'Analyzing mesh topology & stats...');
       await yieldToPaint();
       if (modelGenerationRef.current !== loadGen) return;
 
+      const st = computeMeshStats(imported);
+
+      reportProgress(78, 'Detecting models & range bands...');
+      await yieldToPaint();
+      if (modelGenerationRef.current !== loadGen) return;
+
+      const detected = extractPlateModels(imported);
+      const multiModelNote =
+        detected.models.length > 1 ? ` • ${detected.models.length} models on plate` : '';
+      const plateNote =
+        nextPlates.length > 1 ? ` • ${nextPlates.length} plates detected` : '';
+
+      reportProgress(90, `Uploading geometry & building BVH (${triCount.toLocaleString()} tris)...`);
+      await yieldToPaint();
+      if (modelGenerationRef.current !== loadGen) return;
+
+      const cleanImported = stripSlotArraysFromMesh(withOriginalColors(imported));
+
+      // Call resetAll() and commit the matching meshData in one synchronous React batch so
+      // triangleSlotRef.current.length always matches meshData's triangle count on render.
       resetAll(triCount);
       loadGen = modelGenerationRef.current;
 
@@ -1697,29 +1758,7 @@ export function App() {
       setPickModelMode(false);
       setPickRangeTarget(null);
       setRangeDimensionsByAxis({ x: [], y: [], z: [] });
-
-      reportProgress(68, 'Analyzing mesh topology & stats...');
-      await yieldToPaint();
-      if (modelGenerationRef.current !== loadGen) return;
-
-      const st = computeMeshStats(imported);
-
-      reportProgress(82, 'Detecting models & range bands...');
-      await yieldToPaint();
-      if (modelGenerationRef.current !== loadGen) return;
-
-      const detected = extractPlateModels(imported);
-      const multiModelNote =
-        detected.models.length > 1 ? ` • ${detected.models.length} models on plate` : '';
       setRangeBandsByAxis(createRangeBandsByAxis(st.boundsMin, st.boundsMax));
-      const plateNote =
-        nextPlates.length > 1 ? ` • ${nextPlates.length} plates detected` : '';
-
-      reportProgress(92, 'Uploading geometry & building BVH...');
-      await yieldToPaint();
-      if (modelGenerationRef.current !== loadGen) return;
-
-      const cleanImported = stripSlotArraysFromMesh(withOriginalColors(imported));
       setMeshData(cleanImported);
       setSlotRevision((r) => r + 1);
       reportProgress(100, 'Ready');
@@ -2066,6 +2105,53 @@ export function App() {
     return true;
   };
 
+  const canUndoSmooth =
+    undoStack.length > 0 && undoStack[undoStack.length - 1].label.startsWith('Smooth Seams');
+
+  const handleSmoothSeamCutAndDespeckle = async () => {
+    if (smoothBusy || importingName) return;
+    setSmoothBusy(true);
+    showToast('Smoothing colour borders & removing specks...');
+    await new Promise<void>((resolve) => {
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => setTimeout(resolve, 0));
+      } else {
+        setTimeout(resolve, 0);
+      }
+    });
+    try {
+      const working = cloneMeshData(buildEffectiveMeshSnapshot());
+      const res = smoothSeamCutAndDespeckle(working);
+      if (!res.changed) {
+        showToast('Colour borders are already smooth');
+        return;
+      }
+      const nextTriCount = Math.floor(res.mesh.positions.length / 9);
+      if (aiProjectionDataRef.current || projectionFrozenRef.current) {
+        if (aiPreviewMode === 'raw') {
+          setAiPreviewMode('toolheads');
+        }
+        if (!projectionFrozenRef.current) {
+          projectionFrozenRef.current = true;
+          setProjectionFrozen(true);
+        }
+        syncFrozenBuffersFromSlots(
+          res.mesh.triangleSlot ?? res.mesh.faceToolheads,
+          res.mesh.faceToolheads,
+          nextTriCount
+        );
+      }
+      commitState(
+        res.mesh,
+        `Smooth Seams: Despeckle (${res.despeckledTriangles.toLocaleString()} triangles smoothed)`
+      );
+    } catch (err) {
+      showToast(`Smooth Seams failed: ${(err as Error).message}`);
+    } finally {
+      setSmoothBusy(false);
+    }
+  };
+
   const handleApplyRangePaint = () => {
     const axisLabel = rangeAxis.toUpperCase();
     if (rangeBands.length === 0) {
@@ -2091,25 +2177,11 @@ export function App() {
       return;
     }
     if (projectionFrozenRef.current && working.triangleSlot) {
-      const nextTriCount = Math.floor(working.positions.length / 9);
-      const nextFrozen = new Uint8Array(nextTriCount * 3);
-      const nextFrozenHas = new Uint8Array(nextTriCount);
-      const slotBytes = sharedToolheadHexes.map((h) => parseHexBytes(h));
-      for (let t = 0; t < nextTriCount; t++) {
-        const s = working.triangleSlot[t];
-        const slotIdx = s >= 0 && s <= 3 ? s : working.faceToolheads[t] ?? 0;
-        const rgb = slotBytes[slotIdx] ?? slotBytes[0];
-        if (rgb) {
-          const fo = t * 3;
-          nextFrozen[fo] = rgb[0];
-          nextFrozen[fo + 1] = rgb[1];
-          nextFrozen[fo + 2] = rgb[2];
-          nextFrozenHas[t] = 1;
-        }
-      }
-      frozenTriColorsRef.current = nextFrozen;
-      frozenTriHasColorRef.current = nextFrozenHas;
-      setFrozenColorRevision((r) => r + 1);
+      syncFrozenBuffersFromSlots(
+        working.triangleSlot,
+        working.faceToolheads,
+        Math.floor(working.positions.length / 9)
+      );
     }
     commitState(working, label);
   };
@@ -3807,11 +3879,11 @@ export function App() {
       setAiProjectionData(proj);
       pushColoursToMesh(null, { projectionFrozen: false });
       validatePipelineMesh('recluster');
-      applyColorReductionRun(proj, false);
+      applyColorReductionRun(proj, !aiReductionSeededRef.current);
     } else if (aiProjectionData) {
       pushColoursToMesh(null, { projectionFrozen: false });
       validatePipelineMesh('recluster');
-      applyColorReductionRun(aiProjectionData, false);
+      applyColorReductionRun(aiProjectionData, !aiReductionSeededRef.current);
     } else {
       pushColoursToMesh(null, { projectionFrozen: false });
       validatePipelineMesh('recluster');
@@ -4210,6 +4282,32 @@ export function App() {
             <Wand2 className="w-4 h-4" />
             <span>AI Assist Paint</span>
           </button>
+
+          <div className="left-toolbar-bottom">
+            <div className="tool-section-label finish">FINISH</div>
+            <button
+              type="button"
+              className="tool-btn smooth-seam-btn"
+              onClick={handleSmoothSeamCutAndDespeckle}
+              disabled={Boolean(importingName) || smoothBusy}
+              title="Despeckle + Majority Smooth — Remove colour specks and saw-tooth boundary spikes while keeping exact triangle count"
+            >
+              <Spline className="w-4 h-4" />
+              <span>{smoothBusy ? 'Smoothing...' : 'Smooth Seams'}</span>
+            </button>
+            {canUndoSmooth && (
+              <button
+                type="button"
+                className="tool-btn undo-smooth-btn"
+                onClick={handleUndo}
+                disabled={smoothBusy}
+                title="Undo the just-applied Smooth Seams"
+              >
+                <Undo2 className="w-4 h-4" />
+                <span>Undo Smooth</span>
+              </button>
+            )}
+          </div>
         </aside>
 
         {/* CENTER 3D VIEWPORT */}
@@ -6445,7 +6543,7 @@ export function App() {
                         )}
                       </div>
 
-                      {(aiAssignment && aiAssignment.rows.length > 0) || aiReduceProgress ? (
+                      {aiProjectionData || (aiAssignment && aiAssignment.rows.length > 0) || aiReduceProgress ? (
                         <>
                           <div className="setting-label">
                             <span>Reduced Clusters (Click row to highlight)</span>
@@ -6534,7 +6632,7 @@ export function App() {
                             </div>
                           )}
 
-                          {aiAssignment && aiAssignment.rows.length > 0 && (
+                          {aiAssignment && aiAssignment.rows.length > 0 ? (
                             <div className="ai-cluster-table">
                             <div className="ai-cluster-head mono">
                               <span>Cluster</span>
@@ -6649,7 +6747,11 @@ export function App() {
                               );
                             })}
                             </div>
-                          )}
+                          ) : !aiReduceProgress ? (
+                            <div className="text-[10px] text-slate-400 px-1.5 py-1 rounded border border-slate-700/60 bg-slate-900/50">
+                              Mesh geometry updated (e.g., Smooth Seams). Click <strong>Re-cluster</strong> to refresh cluster rows.
+                            </div>
+                          ) : null}
 
                           <div className="mt-2 p-2 rounded border border-slate-700/70 bg-slate-900/60 space-y-1.5">
                             <div className="flex items-center justify-between text-[10px] text-slate-300 mono">

@@ -407,8 +407,11 @@ export function reduceMeshAlbedoColorsFromBuffers(
     };
   }
 
-  // Step 1: Distance-based palette discovery (never fixed-k):
-  // Add a new cluster whenever a sample is farther than `threshold` (max-channel dist)
+  // Step 1: Order-independent, histogram-seeded palette discovery (never fixed-k):
+  // Accumulate exact weighted RGB sums into fine RGB histogram bins (adaptive to threshold so
+  // intra-bin spread is always <= threshold / 2), sort bins by descending weight so dominant
+  // colour modes seed clusters first (eliminating triangle-order sensitivity and edge-sample drift),
+  // then add a new cluster whenever a bin's exact mean is farther than `threshold` (max-channel dist)
   // from every existing centroid; otherwise update the closest cluster's running mean.
   interface DistClusterState {
     id: number;
@@ -422,19 +425,118 @@ export function reduceMeshAlbedoColorsFromBuffers(
     meanB: number;
   }
 
+  interface HistogramBin {
+    key: number;
+    sumR: number;
+    sumG: number;
+    sumB: number;
+    weight: number;
+    clusterId: number;
+  }
+
   const discovered: DistClusterState[] = [];
   const safeThreshold = Math.max(0, threshold);
   const triStep1ClusterId = new Int32Array(triCount).fill(-1);
   let nextDiscoveredId = 0;
-  const progressStep = Math.max(1, Math.floor(activeCount / 10));
 
-  for (let i = 0; i < activeCount; i++) {
-    const t = activeIndices[i];
-    const o = t * 3;
-    const r = Math.max(0, Math.min(255, filledColors[o]));
-    const g = Math.max(0, Math.min(255, filledColors[o + 1]));
-    const b = Math.max(0, Math.min(255, filledColors[o + 2]));
-    const w = sampleCounts && sampleCounts[t] > 0 ? sampleCounts[t] : 1;
+  // Choose bin granularity so max intra-bin channel spread is at most floor(threshold / 2)
+  const binShift = safeThreshold >= 6 ? 2 : safeThreshold >= 3 ? 1 : 0;
+  const bins: HistogramBin[] = [];
+  const triBinIdx = new Int32Array(activeCount);
+
+  if (binShift === 2) {
+    // Fast flat LUT for 64x64x64 = 262,144 bins (zero Map hashing overhead on million-tri meshes)
+    const binLut = new Int32Array(1 << 18).fill(-1);
+    for (let i = 0; i < activeCount; i++) {
+      const t = activeIndices[i];
+      const o = t * 3;
+      const r = Math.max(0, Math.min(255, filledColors[o]));
+      const g = Math.max(0, Math.min(255, filledColors[o + 1]));
+      const b = Math.max(0, Math.min(255, filledColors[o + 2]));
+      const w = sampleCounts && sampleCounts[t] > 0 ? sampleCounts[t] : 1;
+      const key = ((Math.round(r) >> 2) << 12) | ((Math.round(g) >> 2) << 6) | (Math.round(b) >> 2);
+      let bIdx = binLut[key];
+      if (bIdx === -1) {
+        bIdx = bins.length;
+        binLut[key] = bIdx;
+        bins.push({
+          key,
+          sumR: r * w,
+          sumG: g * w,
+          sumB: b * w,
+          weight: w,
+          clusterId: -1,
+        });
+      } else {
+        const bin = bins[bIdx];
+        bin.sumR += r * w;
+        bin.sumG += g * w;
+        bin.sumB += b * w;
+        bin.weight += w;
+      }
+      triBinIdx[i] = bIdx;
+    }
+  } else {
+    const binMap = new Map<number, number>();
+    const bits = 8 - binShift;
+    for (let i = 0; i < activeCount; i++) {
+      const t = activeIndices[i];
+      const o = t * 3;
+      const r = Math.max(0, Math.min(255, filledColors[o]));
+      const g = Math.max(0, Math.min(255, filledColors[o + 1]));
+      const b = Math.max(0, Math.min(255, filledColors[o + 2]));
+      const w = sampleCounts && sampleCounts[t] > 0 ? sampleCounts[t] : 1;
+      const key =
+        ((Math.round(r) >> binShift) << (bits * 2)) |
+        ((Math.round(g) >> binShift) << bits) |
+        (Math.round(b) >> binShift);
+      let bIdx = binMap.get(key);
+      if (bIdx === undefined) {
+        bIdx = bins.length;
+        binMap.set(key, bIdx);
+        bins.push({
+          key,
+          sumR: r * w,
+          sumG: g * w,
+          sumB: b * w,
+          weight: w,
+          clusterId: -1,
+        });
+      } else {
+        const bin = bins[bIdx];
+        bin.sumR += r * w;
+        bin.sumG += g * w;
+        bin.sumB += b * w;
+        bin.weight += w;
+      }
+      triBinIdx[i] = bIdx;
+    }
+  }
+
+  onProgress?.({
+    restart: 1,
+    totalRestarts: 1,
+    iteration: 1,
+    maxIterations: 1,
+    percent: 45,
+  });
+
+  // Process histogram bins in descending weight order (deterministic tie-break by key)
+  // so major colour peaks anchor clusters before rare anti-aliased edge bins are seen.
+  const sortedBinOrder = new Int32Array(bins.length);
+  for (let i = 0; i < bins.length; i++) sortedBinOrder[i] = i;
+  sortedBinOrder.sort((ia, ib) => {
+    const diff = bins[ib].weight - bins[ia].weight;
+    return diff !== 0 ? diff : bins[ia].key - bins[ib].key;
+  });
+
+  const binProgressStep = Math.max(1, Math.floor(sortedBinOrder.length / 5));
+  for (let s = 0; s < sortedBinOrder.length; s++) {
+    const bin = bins[sortedBinOrder[s]];
+    const r = bin.sumR / bin.weight;
+    const g = bin.sumG / bin.weight;
+    const b = bin.sumB / bin.weight;
+    const w = bin.weight;
 
     let bestIdx = -1;
     let bestD = Infinity;
@@ -452,36 +554,40 @@ export function reduceMeshAlbedoColorsFromBuffers(
       discovered.push({
         id: newId,
         sourceIds: [newId],
-        sumR: r * w,
-        sumG: g * w,
-        sumB: b * w,
+        sumR: bin.sumR,
+        sumG: bin.sumG,
+        sumB: bin.sumB,
         pixelCount: w,
         meanR: r,
         meanG: g,
         meanB: b,
       });
-      triStep1ClusterId[t] = newId;
+      bin.clusterId = newId;
     } else {
       const target = discovered[bestIdx];
-      target.sumR += r * w;
-      target.sumG += g * w;
-      target.sumB += b * w;
+      target.sumR += bin.sumR;
+      target.sumG += bin.sumG;
+      target.sumB += bin.sumB;
       target.pixelCount += w;
       target.meanR = target.sumR / target.pixelCount;
       target.meanG = target.sumG / target.pixelCount;
       target.meanB = target.sumB / target.pixelCount;
-      triStep1ClusterId[t] = target.id;
+      bin.clusterId = target.id;
     }
 
-    if ((i + 1) % progressStep === 0) {
+    if ((s + 1) % binProgressStep === 0) {
       onProgress?.({
         restart: 1,
         totalRestarts: 1,
         iteration: 1,
         maxIterations: 1,
-        percent: Math.min(80, 15 + Math.round(((i + 1) / activeCount) * 65)),
+        percent: Math.min(80, 45 + Math.round(((s + 1) / sortedBinOrder.length) * 35)),
       });
     }
+  }
+
+  for (let i = 0; i < activeCount; i++) {
+    triStep1ClusterId[activeIndices[i]] = bins[triBinIdx[i]].clusterId;
   }
 
   // Sort discovered clusters by pixel count descending BEFORE merging
