@@ -36,18 +36,23 @@ function sanitizeModelName(name: string): string {
   return clean.length > 0 ? clean : 'Snapmaker_U1_Model';
 }
 
-function buildCleanExportTriangles(
+interface KeptExportTri {
+  v1: number;
+  v2: number;
+  v3: number;
+  th: ToolheadId;
+}
+
+function collectCleanExportTriangles(
   triCount: number,
   vertexIds: Int32Array,
-  faceToolheads: Int8Array | Uint8Array,
-  toolheads: ToolheadSlot[]
+  faceToolheads: Int8Array | Uint8Array
 ): {
-  trianglesXml: string;
-  keptTriCount: number;
-  inUseSlots: ToolheadSlot[];
+  keptTris: KeptExportTri[];
+  usedSlotIds: Set<number>;
 } {
   if (triCount === 0) {
-    return { trianglesXml: '', keptTriCount: 0, inUseSlots: toolheads.slice(0, 1) };
+    return { keptTris: [], usedSlotIds: new Set<number>() };
   }
 
   // Filter collapsed zero-edge slivers (v1===v2 etc.) and exact duplicate faces without
@@ -59,7 +64,7 @@ function buildCleanExportTriangles(
   const faceB = new Int32Array(faceCap);
   const faceC = new Int32Array(faceCap);
 
-  const keptTris: Array<{ v1: number; v2: number; v3: number; th: ToolheadId }> = [];
+  const keptTris: KeptExportTri[] = [];
   const usedSlotIds = new Set<number>();
 
   for (let t = 0; t < triCount; t++) {
@@ -96,11 +101,13 @@ function buildCleanExportTriangles(
     usedSlotIds.add(th);
   }
 
-  // Keep slots in ascending slot order (0..3) and omit freed/unused slots from <basematerials>
-  const orderedSlots = [...toolheads].sort((a, b) => a.id - b.id);
-  const filteredSlots = orderedSlots.filter((slot) => usedSlotIds.has(slot.id));
-  const inUseSlots = filteredSlots.length > 0 ? filteredSlots : orderedSlots.slice(0, 1);
+  return { keptTris, usedSlotIds };
+}
 
+function serializeExportTrianglesXml(
+  keptTris: readonly KeptExportTri[],
+  inUseSlots: readonly ToolheadSlot[]
+): string {
   const slotToMatIdx = new Map<number, number>();
   inUseSlots.forEach((slot, idx) => slotToMatIdx.set(slot.id, idx));
 
@@ -112,12 +119,7 @@ function buildCleanExportTriangles(
     trianglesLines[i] =
       `          <triangle v1="${tri.v1}" v2="${tri.v2}" v3="${tri.v3}" pid="1" p1="${matIdx}" p2="${matIdx}" p3="${matIdx}" paint_color="${paintCode}" slic3rpe:mmu_segmentation="${paintCode}" />`;
   }
-
-  return {
-    trianglesXml: trianglesLines.join('\n'),
-    keptTriCount: keptTris.length,
-    inUseSlots,
-  };
+  return trianglesLines.join('\n');
 }
 
 function formatCoord(val: number): string {
@@ -148,19 +150,26 @@ export async function export3MF(
   const safeName = sanitizeModelName(mesh.name);
   const triCount = getTriangleCount(mesh);
 
-  // Weld at the same 1e4 (0.0001 mm) tolerance used by analyzeTopology BEFORE translating
-  // so Float32 bed centering cannot split existing seams across quantization boundaries.
-  const { uniquePositions, uniqueVertCount, vertexIds } = weldVerticesFlat(mesh.positions);
+  const exportSlots = new Uint8Array(triCount);
+  const srcSlots =
+    mesh.triangleSlot && mesh.triangleSlot.length === triCount
+      ? mesh.triangleSlot
+      : mesh.faceToolheads;
+  for (let t = 0; t < triCount; t++) {
+    const raw = srcSlots[t] ?? -1;
+    exportSlots[t] = raw >= 0 && raw <= 3 ? raw : (mesh.faceToolheads[t] ?? 0);
+  }
 
+  // Compute global bed-centering shift across all triangles so multi-model relative positions stay exact.
   let shiftX = 0;
   let shiftY = 0;
   let shiftZ = 0;
-  if (options.centerOnBuildPlate && uniqueVertCount > 0) {
+  if (options.centerOnBuildPlate && triCount > 0) {
     let minX = Infinity, minY = Infinity, minZ = Infinity;
     let maxX = -Infinity, maxY = -Infinity;
-    for (let i = 0; i < uniqueVertCount; i++) {
-      const o = i * 3;
-      const x = uniquePositions[o], y = uniquePositions[o + 1], z = uniquePositions[o + 2];
+    const posLen = triCount * 9;
+    for (let i = 0; i < posLen; i += 3) {
+      const x = mesh.positions[i], y = mesh.positions[i + 1], z = mesh.positions[i + 2];
       if (x < minX) minX = x;
       if (y < minY) minY = y;
       if (z < minZ) minZ = z;
@@ -171,6 +180,93 @@ export async function export3MF(
     shiftY = (minY + maxY) * 0.5;
     shiftZ = minZ;
   }
+
+  // Group triangles by distinct faceParts when multiple imported models/parts exist on the plate.
+  interface ExportModelGroup {
+    partId: number;
+    name: string;
+    positions: Float32Array;
+    slots: Uint8Array;
+    triCount: number;
+  }
+
+  const exportGroups: ExportModelGroup[] = [];
+  if (mesh.faceParts && mesh.faceParts.length === triCount && triCount > 0) {
+    const partTriCounts = new Map<number, number>();
+    const partOrder: number[] = [];
+    for (let t = 0; t < triCount; t++) {
+      const p = mesh.faceParts[t];
+      const prev = partTriCounts.get(p);
+      if (prev === undefined) {
+        partOrder.push(p);
+        partTriCounts.set(p, 1);
+      } else {
+        partTriCounts.set(p, prev + 1);
+      }
+    }
+    if (partOrder.length > 1) {
+      const groupMap = new Map<number, { positions: Float32Array; slots: Uint8Array; cursor: number }>();
+      for (const p of partOrder) {
+        const cnt = partTriCounts.get(p) ?? 0;
+        groupMap.set(p, {
+          positions: new Float32Array(cnt * 9),
+          slots: new Uint8Array(cnt),
+          cursor: 0,
+        });
+      }
+      for (let t = 0; t < triCount; t++) {
+        const g = groupMap.get(mesh.faceParts[t])!;
+        const dstP = g.cursor * 9;
+        const srcP = t * 9;
+        for (let m = 0; m < 9; m++) g.positions[dstP + m] = mesh.positions[srcP + m];
+        g.slots[g.cursor] = exportSlots[t];
+        g.cursor++;
+      }
+      partOrder.forEach((p, idx) => {
+        const g = groupMap.get(p)!;
+        const rawPartName = mesh.facePartNames?.[p]?.trim();
+        exportGroups.push({
+          partId: p,
+          name: sanitizeModelName(rawPartName || `${safeName}_${idx + 1}`),
+          positions: g.positions,
+          slots: g.slots,
+          triCount: g.cursor,
+        });
+      });
+    }
+  }
+
+  if (exportGroups.length === 0) {
+    exportGroups.push({
+      partId: 1,
+      name: safeName,
+      positions: mesh.positions,
+      slots: exportSlots,
+      triCount,
+    });
+  }
+
+  // Pre-weld each model group and collect clean (non-degenerate, non-duplicate) triangles
+  // FIRST so <basematerials id="1"> includes ONLY toolhead slots actually present in kept triangles.
+  const preparedGroups = exportGroups.map((grp) => {
+    const { uniquePositions, uniqueVertCount, vertexIds } = weldVerticesFlat(grp.positions);
+    const { keptTris, usedSlotIds } = collectCleanExportTriangles(grp.triCount, vertexIds, grp.slots);
+    return {
+      grp,
+      uniquePositions,
+      uniqueVertCount,
+      keptTris,
+      usedSlotIds,
+    };
+  });
+
+  const globalUsedSlotIds = new Set<number>();
+  for (const pg of preparedGroups) {
+    for (const id of pg.usedSlotIds) globalUsedSlotIds.add(id);
+  }
+  const orderedSlots = [...toolheads].sort((a, b) => a.id - b.id);
+  const globalFilteredSlots = orderedSlots.filter((slot) => globalUsedSlotIds.has(slot.id));
+  const inUseSlots = globalFilteredSlots.length > 0 ? globalFilteredSlots : orderedSlots.slice(0, 1);
 
   const contentTypesXml = `<?xml version="1.0" encoding="UTF-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -186,28 +282,6 @@ export async function export3MF(
 </Relationships>
 `;
 
-  const modelRelsXml = `<?xml version="1.0" encoding="UTF-8"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Target="/3D/Objects/object_1.model" Id="rel-1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel" />
-</Relationships>
-`;
-
-  const exportSlots = new Uint8Array(triCount);
-  const srcSlots =
-    mesh.triangleSlot && mesh.triangleSlot.length === triCount
-      ? mesh.triangleSlot
-      : mesh.faceToolheads;
-  for (let t = 0; t < triCount; t++) {
-    const raw = srcSlots[t] ?? -1;
-    exportSlots[t] = raw >= 0 && raw <= 3 ? raw : (mesh.faceToolheads[t] ?? 0);
-  }
-  const { trianglesXml, keptTriCount, inUseSlots } = buildCleanExportTriangles(
-    triCount,
-    vertexIds,
-    exportSlots,
-    toolheads
-  );
-
   const baseMaterialsXml = inUseSlots
     .map(
       (slot) =>
@@ -215,22 +289,52 @@ export async function export3MF(
     )
     .join('\n');
 
-  const verticesLines = new Array<string>(uniqueVertCount);
-  for (let i = 0; i < uniqueVertCount; i++) {
-    const o = i * 3;
-    const vx = formatCoord(uniquePositions[o] - shiftX);
-    const vy = formatCoord(uniquePositions[o + 1] - shiftY);
-    const rawZ = uniquePositions[o + 2] - shiftZ;
-    const vz = formatCoord(options.centerOnBuildPlate && rawZ < 0 ? 0 : rawZ);
-    verticesLines[i] = `          <vertex x="${vx}" y="${vy}" z="${vz}" />`;
-  }
-  const verticesXml = verticesLines.join('\n');
-
   const bedCenterX = options.centerOnBuildPlate ? SNAPMAKER_U1.buildVolume.x / 2 : 0;
   const bedCenterY = options.centerOnBuildPlate ? SNAPMAKER_U1.buildVolume.y / 2 : 0;
   const buildTransform = `1 0 0 0 1 0 0 0 1 ${bedCenterX} ${bedCenterY} 0`;
 
-  const object1Xml = `<?xml version="1.0" encoding="UTF-8"?>
+  const makeUuid = (seq: number) =>
+    `${seq.toString(16).padStart(8, '0')}-81cb-4c03-9d28-80fed5dfa1dc`;
+
+  interface BuiltExportObject {
+    fileIndex: number;
+    partObjId: number;
+    wrapperId: number;
+    name: string;
+    path: string;
+    keptTriCount: number;
+    objectXml: string;
+  }
+
+  const builtObjects: BuiltExportObject[] = [];
+  const distinctP1Values = new Set<number>();
+  const p1CheckRegex = /<triangle\b[^>]*\bp1="(\d+)"/g;
+  const totalExportObjects = preparedGroups.length;
+
+  for (let idx = 0; idx < totalExportObjects; idx++) {
+    const { grp, uniquePositions, uniqueVertCount, keptTris } = preparedGroups[idx];
+    const fileIndex = idx + 1;
+    // Globally unique object IDs across all /3D/Objects/object_N.model files and 3D/3dmodel.model
+    // (OrcaSlicer / Bambu Studio / Snapmaker Orca index sub-objects & <part id="..."> by objectid;
+    // reusing id="1" across object_1.model and object_2.model causes object_2 to collide or drop).
+    // For single-object export (N=1), partObjId=1 and wrapperId=2 (unchanged).
+    const partObjId = idx + 1;
+    const wrapperId = totalExportObjects + idx + 1;
+    const trianglesXml = serializeExportTrianglesXml(keptTris, inUseSlots);
+    const keptTriCount = keptTris.length;
+
+    const verticesLines = new Array<string>(uniqueVertCount);
+    for (let i = 0; i < uniqueVertCount; i++) {
+      const o = i * 3;
+      const vx = formatCoord(uniquePositions[o] - shiftX);
+      const vy = formatCoord(uniquePositions[o + 1] - shiftY);
+      const rawZ = uniquePositions[o + 2] - shiftZ;
+      const vz = formatCoord(options.centerOnBuildPlate && rawZ < 0 ? 0 : rawZ);
+      verticesLines[i] = `          <vertex x="${vx}" y="${vy}" z="${vz}" />`;
+    }
+    const verticesXml = verticesLines.join('\n');
+
+    const objectXml = `<?xml version="1.0" encoding="UTF-8"?>
 <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" xmlns:slic3rpe="http://schemas.slic3r.org/3mf/2017/06" requiredextensions="p">
   <metadata name="BambuStudio:3mfVersion">1</metadata>
   <metadata name="slic3rpe:Version3mf">1</metadata>
@@ -238,7 +342,7 @@ export async function export3MF(
     <basematerials id="1">
 ${baseMaterialsXml}
     </basematerials>
-    <object id="1" p:UUID="00000001-81cb-4c03-9d28-80fed5dfa1dc" name="${escapeXml(safeName)}" type="model" pid="1" pindex="0">
+    <object id="${partObjId}" p:UUID="${makeUuid(fileIndex * 10 + 1)}" name="${escapeXml(grp.name)}" type="model" pid="1" pindex="0">
       <mesh>
         <vertices>
 ${verticesXml}
@@ -253,18 +357,59 @@ ${trianglesXml}
 </model>
 `;
 
-  // Verify written XML back: count distinct p1 values across all written <triangle> elements
-  const distinctP1Values = new Set<number>();
-  const p1CheckRegex = /<triangle\b[^>]*\bp1="(\d+)"/g;
-  let p1Match: RegExpExecArray | null;
-  while ((p1Match = p1CheckRegex.exec(object1Xml)) !== null) {
-    distinctP1Values.add(Number(p1Match[1]));
+    p1CheckRegex.lastIndex = 0;
+    let p1Match: RegExpExecArray | null;
+    while ((p1Match = p1CheckRegex.exec(objectXml)) !== null) {
+      distinctP1Values.add(Number(p1Match[1]));
+    }
+
+    builtObjects.push({
+      fileIndex,
+      partObjId,
+      wrapperId,
+      name: grp.name,
+      path: `/3D/Objects/object_${fileIndex}.model`,
+      keptTriCount,
+      objectXml,
+    });
   }
+
   if (inUseSlots.length > 1 && distinctP1Values.size < 2) {
     throw new Error(
       `3MF export aborted: ${inUseSlots.length} toolhead slots are in use, but written XML contains only ${distinctP1Values.size} distinct p1 value(s).`
     );
   }
+
+  const modelRelsLines = builtObjects
+    .map(
+      (obj) =>
+        `  <Relationship Target="${obj.path}" Id="rel-${obj.fileIndex}" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel" />`
+    )
+    .join('\n');
+
+  const modelRelsXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+${modelRelsLines}
+</Relationships>
+`;
+
+  const rootObjectsXml = builtObjects
+    .map(
+      (obj) =>
+        `    <object id="${obj.wrapperId}" p:UUID="${makeUuid(obj.fileIndex * 10 + 2)}" name="${escapeXml(obj.name)}" type="model">
+      <components>
+        <component p:path="${obj.path}" objectid="${obj.partObjId}" p:UUID="${makeUuid(obj.fileIndex * 10 + 3)}" transform="1 0 0 0 1 0 0 0 1 0 0 0" />
+      </components>
+    </object>`
+    )
+    .join('\n');
+
+  const buildItemsXml = builtObjects
+    .map(
+      (obj) =>
+        `    <item objectid="${obj.wrapperId}" p:UUID="${makeUuid(obj.fileIndex * 10 + 4)}" transform="${buildTransform}" printable="1" />`
+    )
+    .join('\n');
 
   const rootModelXml = `<?xml version="1.0" encoding="UTF-8"?>
 <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" xmlns:slic3rpe="http://schemas.slic3r.org/3mf/2017/06" requiredextensions="p">
@@ -276,14 +421,10 @@ ${trianglesXml}
     <basematerials id="1">
 ${baseMaterialsXml}
     </basematerials>
-    <object id="2" p:UUID="00000002-81cb-4c03-9d28-80fed5dfa1dc" name="${escapeXml(safeName)}" type="model">
-      <components>
-        <component p:path="/3D/Objects/object_1.model" objectid="1" p:UUID="00000003-81cb-4c03-9d28-80fed5dfa1dc" transform="1 0 0 0 1 0 0 0 1 0 0 0" />
-      </components>
-    </object>
+${rootObjectsXml}
   </resources>
   <build>
-    <item objectid="2" p:UUID="00000004-81cb-4c03-9d28-80fed5dfa1dc" transform="${buildTransform}" printable="1" />
+${buildItemsXml}
   </build>
 </model>
 `;
@@ -300,19 +441,42 @@ ${baseMaterialsXml}
     .map(([k, v]) => `    <metadata key="${escapeXml(k)}" value="${escapeXml(v)}" />`)
     .join('\n');
 
-  const modelSettingsXml = `<?xml version="1.0" encoding="UTF-8"?>
-<config>
-  <object id="2">
-    <metadata key="name" value="${escapeXml(safeName)}" />
+  const modelSettingsObjectsXml = builtObjects
+    .map(
+      (obj) => `  <object id="${obj.wrapperId}">
+    <metadata key="name" value="${escapeXml(obj.name)}" />
     <metadata key="extruder" value="1" />
-    <metadata key="face_count" value="${keptTriCount}" />
-${objectOverridesXml ? `${objectOverridesXml}\n` : ''}    <part id="1" subtype="normal_part">
-      <metadata key="name" value="${escapeXml(safeName)}" />
+    <metadata key="face_count" value="${obj.keptTriCount}" />
+${objectOverridesXml ? `${objectOverridesXml}\n` : ''}    <part id="${obj.partObjId}" subtype="normal_part">
+      <metadata key="name" value="${escapeXml(obj.name)}" />
       <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1" />
       <metadata key="extruder" value="1" />
-      <mesh_stat face_count="${keptTriCount}" edges_fixed="0" degenerate_facets="0" facets_removed="0" facets_reversed="0" backwards_edges="0" />
+      <mesh_stat face_count="${obj.keptTriCount}" edges_fixed="0" degenerate_facets="0" facets_removed="0" facets_reversed="0" backwards_edges="0" />
     </part>
-  </object>
+  </object>`
+    )
+    .join('\n');
+
+  const plateInstancesXml = builtObjects
+    .map(
+      (obj, idx) => `    <model_instance>
+      <metadata key="object_id" value="${obj.wrapperId}" />
+      <metadata key="instance_id" value="0" />
+      <metadata key="identify_id" value="${100 + idx}" />
+    </model_instance>`
+    )
+    .join('\n');
+
+  const assembleItemsXml = builtObjects
+    .map(
+      (obj) =>
+        `    <assemble_item object_id="${obj.wrapperId}" instance_id="0" transform="${buildTransform}" offset="0 0 0" />`
+    )
+    .join('\n');
+
+  const modelSettingsXml = `<?xml version="1.0" encoding="UTF-8"?>
+<config>
+${modelSettingsObjectsXml}
   <plate>
     <metadata key="plater_id" value="1" />
     <metadata key="plater_name" value="" />
@@ -320,14 +484,10 @@ ${objectOverridesXml ? `${objectOverridesXml}\n` : ''}    <part id="1" subtype="
     <metadata key="is_seq_print" value="false" />
     <metadata key="filament_map_mode" value="Auto" />
     <metadata key="filament_maps" value="1 2 3 4" />
-    <model_instance>
-      <metadata key="object_id" value="2" />
-      <metadata key="instance_id" value="0" />
-      <metadata key="identify_id" value="100" />
-    </model_instance>
+${plateInstancesXml}
   </plate>
   <assemble>
-    <assemble_item object_id="2" instance_id="0" transform="${buildTransform}" offset="0 0 0" />
+${assembleItemsXml}
   </assemble>
 </config>
 `;
@@ -335,16 +495,22 @@ ${objectOverridesXml ? `${objectOverridesXml}\n` : ''}    <part id="1" subtype="
   const includeProjectSettings = options.includeProjectSettings !== false;
   const projectSettingsJson = JSON.stringify(adaptedSettings.projectSettings, null, 4);
 
-  const slic3rModelConfig = `<?xml version="1.0" encoding="UTF-8"?>
-<objects>
-  <object id="2" instances_count="1">
-    <metadata type="object" key="name" value="${escapeXml(safeName)}" />
+  const slic3rObjectsXml = builtObjects
+    .map(
+      (obj) => `  <object id="${obj.wrapperId}" instances_count="1">
+    <metadata type="object" key="name" value="${escapeXml(obj.name)}" />
     <metadata type="object" key="extruder" value="1" />
     <metadata type="object" key="wipe_tower" value="${adaptedSettings.projectSettings.enable_prime_tower === '1' ? '1' : '0'}" />
     <metadata type="object" key="mmu_segmented" value="1" />
     <metadata type="object" key="snapmaker_u1_toolhead_colors" value="${escapeXml(filamentColorsCsv)}" />
     <metadata type="object" key="snapmaker_u1_toolhead_filaments" value="${escapeXml(filamentTypesCsv)}" />
-  </object>
+  </object>`
+    )
+    .join('\n');
+
+  const slic3rModelConfig = `<?xml version="1.0" encoding="UTF-8"?>
+<objects>
+${slic3rObjectsXml}
 </objects>
 `;
 
@@ -352,7 +518,9 @@ ${objectOverridesXml ? `${objectOverridesXml}\n` : ''}    <part id="1" subtype="
   zip.file('_rels/.rels', relsXml);
   zip.file('3D/_rels/3dmodel.model.rels', modelRelsXml);
   zip.file('3D/3dmodel.model', rootModelXml);
-  zip.file('3D/Objects/object_1.model', object1Xml);
+  for (const obj of builtObjects) {
+    zip.file(`3D/Objects/object_${obj.fileIndex}.model`, obj.objectXml);
+  }
   zip.file('Metadata/model_settings.config', modelSettingsXml);
   if (includeProjectSettings) {
     zip.file('Metadata/project_settings.config', projectSettingsJson);

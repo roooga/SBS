@@ -5097,4 +5097,71 @@ describe('Smart Fill By Angle Cursor Area Selection', () => {
     expect(hasRed).toBe(true);
     expect(hasOrange).toBe(true);
   });
+
+  it('repairMeshData and export3MF preserve all models on a multi-model plate as separate 3MF objects', async () => {
+    // Model 1: high-poly sphere (thousands of tris), slot 0
+    const hero = createPrimitiveMeshData('sphere', 30, 0);
+    // Model 2: small 12-tri cube base (far below 0.2% of a huge mesh if hero were huge, and < 16 tris!), slot 1
+    const base = createPrimitiveMeshData('cube', 10, 1);
+    for (let i = 0; i < base.positions.length; i += 3) {
+      base.positions[i] += 40; // offset next to hero on build plate
+    }
+
+    const heroTris = hero.faceToolheads.length;
+    const baseTris = base.faceToolheads.length;
+    const totalTris = heroTris + baseTris;
+    const combinedPos = new Float32Array(totalTris * 9);
+    combinedPos.set(hero.positions, 0);
+    combinedPos.set(base.positions, hero.positions.length);
+    const combinedTh = new Uint8Array(totalTris);
+    combinedTh.set(hero.faceToolheads, 0);
+    combinedTh.set(base.faceToolheads, heroTris);
+    const combinedParts = new Uint32Array(totalTris);
+    combinedParts.fill(1, 0, heroTris);
+    combinedParts.fill(2, heroTris, totalTris);
+
+    const combinedMesh = {
+      name: 'DualPlate',
+      positions: combinedPos,
+      faceToolheads: combinedTh,
+      faceParts: combinedParts,
+      facePartNames: { 1: 'HeroModel', 2: 'SmallBase' },
+    };
+
+    // 1. Auto-Repair must NOT drop SmallBase (12 tris) even though it is < 16 tris next to HeroModel
+    const repaired = repairMeshData(combinedMesh).repaired;
+    expect(repaired.faceToolheads.length).toBe(totalTris);
+
+    // 2. export3MF must emit two separate object files and two <item> build entries
+    const blob = await export3MF(repaired, DEFAULT_TOOLHEADS, { centerOnBuildPlate: true });
+    const buf = await blob.arrayBuffer();
+    const zip = await JSZip.loadAsync(buf);
+    expect(zip.file('3D/Objects/object_1.model')).not.toBeNull();
+    expect(zip.file('3D/Objects/object_2.model')).not.toBeNull();
+    const rootXml = await zip.file('3D/3dmodel.model')!.async('string');
+    expect(rootXml).toContain('HeroModel');
+    expect(rootXml).toContain('SmallBase');
+    expect((rootXml.match(/<item\b/g) ?? []).length).toBe(2);
+
+    // 3. Round-trip parse3MF recovers both models with exact triangle counts and preserved names
+    const reimported = await parse3MF(buf, 'DualPlate.3mf');
+    expect(reimported.mesh.faceToolheads.length).toBe(totalTris);
+    const plateModels = extractPlateModels(reimported.mesh).models;
+    expect(plateModels.length).toBe(2);
+    expect(plateModels.map((m) => m.name)).toEqual(['HeroModel', 'SmallBase']);
+    expect(plateModels[0].triangleCount).toBe(heroTris);
+    expect(plateModels[1].triangleCount).toBe(baseTris);
+
+    // 4. Even when both shells share the SAME faceParts ID (single-object 3MF/STL with a 12-tri base),
+    // repairMeshData must NEVER drop the 12-triangle base shell!
+    const singlePartMesh = {
+      name: 'SinglePartWithBase',
+      positions: combinedPos,
+      faceToolheads: combinedTh,
+      faceParts: new Uint32Array(totalTris).fill(1),
+    };
+    const repairedSinglePart = repairMeshData(singlePartMesh).repaired;
+    expect(repairedSinglePart.faceToolheads.length).toBe(totalTris);
+    expect(analyzeTopology(repairedSinglePart.positions).shellCount).toBe(2);
+  });
 });

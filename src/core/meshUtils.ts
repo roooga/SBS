@@ -1018,11 +1018,10 @@ function dropTinyShellsPass(
   if (topo.shellCount <= 1) {
     return { positions, faceToolheads, faceParts, originalToolheads, removedTinyShells: 0 };
   }
-  let maxShellSize = 0;
-  for (let s = 0; s < topo.shellCount; s++) {
-    if (topo.shellSizes[s] > maxShellSize) maxShellSize = topo.shellSizes[s];
-  }
-  const minShellKeep = maxShellSize >= 100 ? Math.max(4, maxShellSize * 0.002) : 4;
+  // Only drop impossible non-solid scraps (< 4 triangles, which cannot form even a closed
+  // tetrahedron). Never drop a valid low-poly shell (e.g. a 12-triangle rectangular base)
+  // even when paired with a multi-million-triangle sculpted model on the same plate.
+  const minShellKeep = 4;
   const dropShell = new Uint8Array(topo.shellCount);
   for (let s = 0; s < topo.shellCount; s++) {
     if (topo.shellSizes[s] < minShellKeep) {
