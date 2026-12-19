@@ -81,12 +81,12 @@ export const AI_ASSIST_PROMPT_TEMPLATE = `You will recolour a 3D model that is p
 
 This model will be 3D printed with four filaments. Choose colours that survive printing: solid, clearly separated hues that stay distinct when printed, with no gradients, no soft transitions and no fine texture. Anything that depends on smooth shading will not print.
 
-I am uploading 5 images: Left, Right, Front, Back, Top. They are the same model at the same scale and lighting, rendered orthographically at 1024x1024. Treat each image separately.
+I am uploading 5 images: Left, Right, Front, Back, Top. They are five views of the exact same painted 3D model at the same scale and lighting, rendered orthographically at 1024x1024, so every part, colour, and painted detail must match consistently across all five views.
 
 Return 5 separate images, in the same order as the inputs, each square, at least 1024x1024, at the highest resolution you can produce.
 
 {{COLOUR_LINE}}
-Use at most four colours in total, and use the exact same colour values in all five images. The model is printed with four filaments, so any fifth colour cannot be printed and will be lost.
+Use at most four colours in total, and use the exact same colour values in all five images. The model is printed with four filaments, so any fifth colour cannot be printed and will be lost. Do not introduce black for outlines, eyes, eyebrows, or fold lines unless black is one of your four chosen colours.
 
 Rules:
 1. Recolour the surface only. Do not redraw, restyle, smooth, simplify or re-proportion. Every silhouette edge, every limb, every strand of hair stays exactly where it is.
@@ -95,6 +95,7 @@ Rules:
 4. The background must be a flat mid-grey, exactly RGB 128 128 128, uniform across the whole frame, with no gradient, no vignette, no shadow and no texture. Keep the silhouette pixel-identical to the input image.
 5. Where a part is ambiguous, follow the original image, not your own interpretation.
 6. Do not change the camera, framing, crop, scale or aspect ratio, and do not add or remove geometry.
+7. Keep every feature identical across all five views: eyes, eyebrows, mouth, logos, and markings must have the exact same colour, style, and placement in every view where they are visible, and must not be invented in one view if absent in another. Never draw ink outlines, ear lines, muscle lines, or cloth-fold lines.
 
 After the images, write a short table: part name and the final colour you used, one row per colour.`;
 

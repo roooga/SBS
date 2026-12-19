@@ -3093,6 +3093,10 @@ describe('Smart Fill By Angle Cursor Area Selection', () => {
     expect(realisticPrompt).toContain(
       'I am uploading 5 images: Left, Right, Front, Back, Top.'
     );
+    expect(realisticPrompt).not.toContain('Treat each image separately.');
+    expect(realisticPrompt).toContain(
+      '7. Keep every feature identical across all five views:'
+    );
     expect(realisticPrompt).toContain(
       `Return 5 separate images, in the same order as the inputs, each square, at least 1024x1024, at the highest resolution you can produce.\n\n${AI_ASSIST_STYLE_INSTRUCTIONS.Realistic}\nUse at most four colours in total, and use the exact same colour values in all five images.`
     );
@@ -5163,5 +5167,189 @@ describe('Smart Fill By Angle Cursor Area Selection', () => {
     const repairedSinglePart = repairMeshData(singlePartMesh).repaired;
     expect(repairedSinglePart.faceToolheads.length).toBe(totalTris);
     expect(analyzeTopology(repairedSinglePart.positions).shellCount).toBe(2);
+  });
+
+  it('optimum projection keeps identity when already aligned, samples thin 3px parts via 1px fallback, and never trades a head-on view for a grazing view', () => {
+    // 1. Identity-safe alignment: solid body already pixel-aligned at (30..90, 30..90) with a 2px
+    //    missing fingertip in the imported image -> bbox is slightly smaller, but identity IoU > bbox IoU.
+    const W = 128, H = 128;
+    const idBuf = new Uint32Array(W * H);
+    const rgba = new Uint8ClampedArray(W * H * 4);
+    for (let p = 0; p < W * H; p++) {
+      rgba[p * 4] = 128; rgba[p * 4 + 1] = 128; rgba[p * 4 + 2] = 128; rgba[p * 4 + 3] = 255;
+    }
+    for (let y = 30; y < 90; y++) {
+      for (let x = 30; x < 90; x++) {
+        idBuf[y * W + x] = 1;
+        const o = (y * W + x) * 4;
+        rgba[o] = 230; rgba[o + 1] = 185; rgba[o + 2] = 157;
+      }
+    }
+    // Rendered silhouette has a 4px fingertip at (90..94, 58..62) that Gemini shortened by 4px
+    for (let y = 58; y < 62; y++) {
+      for (let x = 90; x < 94; x++) {
+        idBuf[y * W + x] = 1;
+      }
+    }
+    const aligned = alignImportedImageToSilhouette(rgba, W, H, idBuf);
+    const reg = computeRegistrationIoU(aligned.rgba, idBuf, aligned.backgroundRgb);
+    expect(aligned.scale).toBeCloseTo(1, 3);
+    expect(reg.iou).toBeGreaterThan(0.99);
+
+    // 2. Two-tier mask fallback: a 3px-wide brown strap (82, 54, 36) is erased by 2px erosion,
+    //    but directly sampled via Tier 1 (1px eroded mask)!
+    const strapTri = {
+      name: 'thin-strap',
+      positions: new Float32Array([-4, 0, -4, 4, 0, -4, 0, 0, 4]),
+      faceToolheads: new Uint8Array([0]),
+    };
+    const camFront = computeAiAssistViewCamera(strapTri, 'Front');
+    const vp = new THREE.Matrix4().multiplyMatrices(camFront.projectionMatrix, camFront.matrixWorldInverse);
+    const m = vp.elements;
+    const cx = 0, cy = 0, cz = (-4 - 4 + 4) / 3;
+    const cw = m[3] * cx + m[7] * cy + m[11] * cz + m[15];
+    const fpx = Math.floor(((m[0] * cx + m[4] * cy + m[8] * cz + m[12]) / cw * 0.5 + 0.5) * 64);
+    const fpy = Math.floor((0.5 - 0.5 * ((m[1] * cx + m[5] * cy + m[9] * cz + m[13]) / cw)) * 64);
+    const strapId = new Uint32Array(64 * 64);
+    const strapDepth = new Float32Array(64 * 64).fill(0.5);
+    const strapRgba = new Uint8ClampedArray(64 * 64 * 4);
+    for (let i = 0; i < 64 * 64; i++) {
+      strapRgba[i * 4] = 128; strapRgba[i * 4 + 1] = 128; strapRgba[i * 4 + 2] = 128; strapRgba[i * 4 + 3] = 255;
+    }
+    // Paint a 3px-tall horizontal brown strap centered on (fpx, fpy) -> 2px erosion erases it, 1px keeps center!
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -6; dx <= 6; dx++) {
+        const p = (fpy + dy) * 64 + (fpx + dx);
+        strapId[p] = 1;
+        strapRgba[p * 4] = 82; strapRgba[p * 4 + 1] = 54; strapRgba[p * 4 + 2] = 36;
+      }
+    }
+    const strapProj = backProjectAndFillMeshColors(strapTri, [{
+      viewName: 'Front',
+      idBuffer: strapId,
+      depthBuffer: strapDepth,
+      cameraMatrix: new Float32Array(vp.elements),
+      cameraWorldMatrix: new Float32Array(camFront.matrixWorld.elements),
+      projectionMatrix: new Float32Array(camFront.projectionMatrix.elements),
+      rgba: strapRgba,
+      width: 64,
+      height: 64,
+    }]);
+    expect(strapProj.rawAssigned[0]).toBe(1);
+    expect(strapProj.rawColors[0]).toBe(82);
+    expect(strapProj.rawColors[1]).toBe(54);
+    expect(strapProj.rawColors[2]).toBe(36);
+
+    // 3. Angle-gated agreement guard: a triangle facing Front at dot ~0.97 and Right at grazing dot ~0.24
+    //    must keep Front's colour on a 5/4 split boundary instead of falling back to the grazing Right view!
+    const steepTri = {
+      name: 'head-on-vs-grazing',
+      // Normal = (25, -100, 0) normalized -> dot(Front=(0,-1,0)) = 0.970, dot(Right=(1,0,0)) = 0.243
+      positions: new Float32Array([0, 0, 0, 10, 2.5, 0, 0, 0, 10]),
+      faceToolheads: new Uint8Array([0]),
+    };
+    const mkView = (vn: 'Front' | 'Right', fillRgb: [number, number, number], splitBorder: boolean) => {
+      const sz = 64;
+      const cam = computeAiAssistViewCamera(steepTri, vn);
+      const mat = new THREE.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+      const id = new Uint32Array(sz * sz).fill(1);
+      const dep = new Float32Array(sz * sz).fill(0.5);
+      const img = new Uint8ClampedArray(sz * sz * 4);
+      for (let i = 0; i < sz * sz; i++) {
+        img[i * 4] = fillRgb[0]; img[i * 4 + 1] = fillRgb[1]; img[i * 4 + 2] = fillRgb[2]; img[i * 4 + 3] = 255;
+      }
+      for (let y = 0; y < sz; y++) {
+        for (let x = 0; x < sz; x++) {
+          if ((x < 8 || x >= sz - 8) && (y < 8 || y >= sz - 8)) {
+            id[y * sz + x] = 0;
+            const o = (y * sz + x) * 4;
+            img[o] = 128; img[o + 1] = 128; img[o + 2] = 128;
+          }
+        }
+      }
+      if (splitBorder) {
+        const el = mat.elements;
+        const tcx = 10 / 3, tcy = 2.5 / 3, tcz = 10 / 3;
+        const tcw = el[3] * tcx + el[7] * tcy + el[11] * tcz + el[15];
+        const tpx = Math.floor(((el[0] * tcx + el[4] * tcy + el[8] * tcz + el[12]) / tcw * 0.5 + 0.5) * sz);
+        const tpy = Math.floor((0.5 - 0.5 * ((el[1] * tcx + el[5] * tcy + el[9] * tcz + el[13]) / tcw)) * sz);
+        // Make 4 of 9 pixels a contrasting colour so agreement = 5/9 = 0.556 < 0.6
+        const offsets = [[-1, -1], [0, -1], [1, -1], [-1, 0]];
+        for (const [dx, dy] of offsets) {
+          const o = ((tpy + dy) * sz + (tpx + dx)) * 4;
+          img[o] = 230; img[o + 1] = 185; img[o + 2] = 157;
+        }
+      }
+      return {
+        viewName: vn,
+        idBuffer: id,
+        depthBuffer: dep,
+        cameraMatrix: new Float32Array(mat.elements),
+        cameraWorldMatrix: new Float32Array(cam.matrixWorld.elements),
+        projectionMatrix: new Float32Array(cam.projectionMatrix.elements),
+        rgba: img,
+        width: sz,
+        height: sz,
+      };
+    };
+    const frontSplit = mkView('Front', [46, 72, 101], true);  // navy dress border (dot = 0.97)
+    const rightGrazing = mkView('Right', [185, 86, 39], false); // orange grazing view (dot = 0.24)
+    const angleProj = backProjectAndFillMeshColors(steepTri, [frontSplit, rightGrazing]);
+    expect(angleProj.rawAssigned[0]).toBe(1);
+    // Must keep Front's navy (46, 72, 101), NOT jump to grazing Right's orange (185, 86, 39)
+    expect(angleProj.rawColors[0]).toBe(46);
+    expect(angleProj.rawColors[1]).toBe(72);
+    expect(angleProj.rawColors[2]).toBe(101);
+  });
+
+  it('slope-scaled mm depth tolerance keeps a layer hidden 0.6 mm under a covering strap', () => {
+    // Two 200 mm triangles facing Front (-Y): A (hidden skin) at y=0, B (covering strap) at y=-0.6 mm.
+    // Legacy eps (2e-3 of the ~800 mm depth range = ~1.6 mm) would wrongly treat A as visible.
+    const S = 100;
+    const layered = {
+      name: 'layered',
+      positions: new Float32Array([
+        -S, 0, -S, S, 0, -S, 0, 0, S, // A: hidden skin
+        -S, -0.6, -S, S, -0.6, -S, 0, -0.6, S, // B: covering strap 0.6 mm in front
+      ]),
+      faceToolheads: new Uint8Array([0, 0]),
+    };
+    const cam = computeAiAssistViewCamera(layered, 'Front');
+    const vp = new THREE.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+    const el = vp.elements;
+    const sz = 1024;
+    const bx = 0, by = -0.6, bz = -S / 3;
+    const bw = el[3] * bx + el[7] * by + el[11] * bz + el[15];
+    const coverDepth = ((el[2] * bx + el[6] * by + el[10] * bz + el[14]) / bw) * 0.5 + 0.5;
+
+    const idBuffer = new Uint32Array(sz * sz).fill(2); // strap B wins every pixel
+    const depthBuffer = new Float32Array(sz * sz).fill(coverDepth);
+    const rgba = new Uint8ClampedArray(sz * sz * 4);
+    for (let i = 0; i < sz * sz; i++) {
+      rgba[i * 4] = 82; rgba[i * 4 + 1] = 54; rgba[i * 4 + 2] = 36; rgba[i * 4 + 3] = 255;
+    }
+    for (let y = 0; y < sz; y++) {
+      for (let x = 0; x < sz; x++) {
+        if ((x < 8 || x >= sz - 8) && (y < 8 || y >= sz - 8)) {
+          idBuffer[y * sz + x] = 0;
+          const o = (y * sz + x) * 4;
+          rgba[o] = 128; rgba[o + 1] = 128; rgba[o + 2] = 128;
+        }
+      }
+    }
+    const proj = backProjectAndFillMeshColors(layered, [{
+      viewName: 'Front',
+      idBuffer,
+      depthBuffer,
+      cameraMatrix: new Float32Array(vp.elements),
+      cameraWorldMatrix: new Float32Array(cam.matrixWorld.elements),
+      projectionMatrix: new Float32Array(cam.projectionMatrix.elements),
+      rgba,
+      width: sz,
+      height: sz,
+    }]);
+    // Covering strap is sampled directly; the 1 mm hidden layer is NOT directly sampled through it
+    expect(proj.rawAssigned[1]).toBe(1);
+    expect(proj.rawAssigned[0]).toBe(0);
   });
 });

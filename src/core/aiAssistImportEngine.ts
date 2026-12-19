@@ -1200,6 +1200,22 @@ export function alignImportedImageToSilhouette(
     }
   }
 
+  // Seed D: Identity (1.0x scale, zero shift) so already pixel-aligned Gemini images
+  // start refinement from their true untouched position instead of a skewed bbox warp.
+  const idSeedOffX = sSrcCx - sDstCx;
+  const idSeedOffY = sSrcCy - sDstCy;
+  const idSeedIoU = evalMaskIoU(
+    smallImpFg, smallIdFg, sw, sh, sSrcCx, sSrcCy, sDstCx, sDstCy,
+    1, 1, idSeedOffX, idSeedOffY, totalSmallIdFg, sImpW, sImpH
+  );
+  if (idSeedIoU > bestSmallIoU + 1e-5) {
+    bestScX = 1;
+    bestScY = 1;
+    bestOffX = idSeedOffX;
+    bestOffY = idSeedOffY;
+    bestSmallIoU = idSeedIoU;
+  }
+
   // Stage 1: Coarse translation sweep on downsampled grid (±4 grid px = ±16px at 1024x1024)
   if (sw >= 16 && sh >= 16 && totalSmallIdFg > 0) {
     const baseOx = bestOffX;
@@ -1312,6 +1328,16 @@ export function alignImportedImageToSilhouette(
     finalOffY = 0;
     bestFullIoU = baselineFullIoU;
   }
+  // Identity floor: never degrade an already well-aligned image below its untouched IoU
+  const identityOffX = srcCx - dstCx;
+  const identityOffY = srcCy - dstCy;
+  if (identityIoU >= bestFullIoU) {
+    finalScX = 1;
+    finalScY = 1;
+    finalOffX = identityOffX;
+    finalOffY = identityOffY;
+    bestFullIoU = identityIoU;
+  }
 
   // Full-resolution 1-pixel polish (step 2 then step 1 when ds > 1)
   if (ds > 1 && totalFullIdFg > 0) {
@@ -1348,6 +1374,26 @@ export function alignImportedImageToSilhouette(
   const finalScale = Math.sqrt(finalScX * finalScY);
   const translateX = dstCx + finalOffX - srcCx * finalScX;
   const translateY = dstCy + finalOffY - srcCy * finalScY;
+
+  if (
+    Math.abs(finalScX - 1) < 1e-6 &&
+    Math.abs(finalScY - 1) < 1e-6 &&
+    Math.abs(translateX) < 1e-6 &&
+    Math.abs(translateY) < 1e-6
+  ) {
+    return {
+      rgba: new Uint8ClampedArray(importedRgba),
+      backgroundRgb: bg,
+      importedBox,
+      renderedBox,
+      scale: 1,
+      scaleX: 1,
+      scaleY: 1,
+      translateX: 0,
+      translateY: 0,
+      applied: false,
+    };
+  }
 
   if (
     Math.abs(finalScX - 1) < 1e-6 &&
@@ -1493,6 +1539,7 @@ export function computeRegistrationIoU(
 export const MIN_VIEW_FACING_DOT = 0.2;
 export const MASK_EROSION_RADIUS_PX = 2;
 export const DEPTH_OCCLUSION_EPS = 2e-3;
+export const DEPTH_OCCLUSION_BASE_MM = 0.15;
 export const WEIGHTED_FILL_MAX_PASSES = 60;
 export const WEIGHTED_FILL_MIN_DOT = 0.3;
 export const WEIGHTED_FILL_LOW_DOT_LOG = 0.5;
@@ -1511,19 +1558,21 @@ function srgbToOklab(r255: number, g255: number, b255: number): [number, number,
   ];
 }
 
-function erodeBinaryMask2Px(
+function erodeBinaryMasks(
   idBuffer: Uint32Array,
   rgba: Uint8ClampedArray,
   width: number,
   height: number,
   backgroundRgb: readonly [number, number, number],
   maxTriId: number
-): Uint8Array {
+): { eroded2Px: Uint8Array; eroded1Px: Uint8Array } {
   const len = width * height;
   const fg = new Uint8Array(len);
-  const tempHoriz = new Uint8Array(len);
-  const out = new Uint8Array(len);
-  if (width < 5 || height < 5) return out;
+  const tempHoriz1 = new Uint8Array(len);
+  const eroded1Px = new Uint8Array(len);
+  const tempHoriz2 = new Uint8Array(len);
+  const eroded2Px = new Uint8Array(len);
+  if (width < 3 || height < 3) return { eroded2Px, eroded1Px };
 
   // Require pixel to be inside both the 3D ID mask and the imported non-background foreground
   // so anti-aliased #808080 background halos inside a slightly shifted silhouette are trimmed.
@@ -1536,12 +1585,35 @@ function erodeBinaryMask2Px(
     }
   }
 
+  // 1-pixel eroded mask (3x3 box) for thin features (fingers, straps, hair tips)
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const p = rowOff + x;
+      if (fg[p - 1] === 1 && fg[p] === 1 && fg[p + 1] === 1) {
+        tempHoriz1[p] = 1;
+      }
+    }
+  }
+  for (let y = 1; y < height - 1; y++) {
+    const rowOff = y * width;
+    for (let x = 1; x < width - 1; x++) {
+      const p = rowOff + x;
+      if (tempHoriz1[p - width] === 1 && tempHoriz1[p] === 1 && tempHoriz1[p + width] === 1) {
+        eroded1Px[p] = 1;
+      }
+    }
+  }
+
+  if (width < 5 || height < 5) return { eroded2Px, eroded1Px };
+
+  // Strict 2-pixel eroded mask (5x5 box) for all main body surfaces
   for (let y = 0; y < height; y++) {
     const rowOff = y * width;
     for (let x = 2; x < width - 2; x++) {
       const p = rowOff + x;
       if (fg[p - 2] === 1 && fg[p - 1] === 1 && fg[p] === 1 && fg[p + 1] === 1 && fg[p + 2] === 1) {
-        tempHoriz[p] = 1;
+        tempHoriz2[p] = 1;
       }
     }
   }
@@ -1552,17 +1624,17 @@ function erodeBinaryMask2Px(
     for (let x = 2; x < width - 2; x++) {
       const p = rowOff + x;
       if (
-        tempHoriz[p - w2] === 1 &&
-        tempHoriz[p - width] === 1 &&
-        tempHoriz[p] === 1 &&
-        tempHoriz[p + width] === 1 &&
-        tempHoriz[p + w2] === 1
+        tempHoriz2[p - w2] === 1 &&
+        tempHoriz2[p - width] === 1 &&
+        tempHoriz2[p] === 1 &&
+        tempHoriz2[p + width] === 1 &&
+        tempHoriz2[p + w2] === 1
       ) {
-        out[p] = 1;
+        eroded2Px[p] = 1;
       }
     }
   }
-  return out;
+  return { eroded2Px, eroded1Px };
 }
 
 export const SAMPLE_AGREEMENT_TOLERANCE = 8;
@@ -1740,6 +1812,10 @@ export function backProjectAndFillMeshColors(
     depthBuffer: Float32Array | null;
     cameraMatrix: Float32Array;
     isOrtho: boolean;
+    /** Depth01 change per world mm (orthographic only; 0 = unknown, use legacy eps) */
+    depthPerMm: number;
+    /** World-space size of one image pixel in mm (orthographic only) */
+    pixelMm: number;
     /** Normalized -forward direction for orthographic views */
     negForwardX: number;
     negForwardY: number;
@@ -1749,6 +1825,7 @@ export function backProjectAndFillMeshColors(
     camPosY: number;
     camPosZ: number;
     erodedModelMask: Uint8Array;
+    erodedModelMask1Px: Uint8Array;
     readPixels: number;
     skippedBackground: number;
     skippedSilhouetteEdge: number;
@@ -1814,7 +1891,7 @@ export function backProjectAndFillMeshColors(
     }
 
     const backgroundRgb = detectBackgroundRgb(rgba, width, height);
-    const erodedModelMask = erodeBinaryMask2Px(
+    const { eroded2Px: erodedModelMask, eroded1Px: erodedModelMask1Px } = erodeBinaryMasks(
       idBuffer,
       rgba,
       width,
@@ -1876,6 +1953,14 @@ export function backProjectAndFillMeshColors(
         input.depthBuffer && input.depthBuffer.length === pixelCount ? input.depthBuffer : null,
       cameraMatrix,
       isOrtho,
+      depthPerMm:
+        isOrtho && projectionMatrix && projectionMatrix.length === 16
+          ? Math.abs(projectionMatrix[10]) * 0.5
+          : 0,
+      pixelMm:
+        isOrtho && projectionMatrix && projectionMatrix.length === 16 && Math.abs(projectionMatrix[0]) > 1e-12
+          ? 2 / (Math.abs(projectionMatrix[0]) * width)
+          : 0,
       negForwardX,
       negForwardY,
       negForwardZ,
@@ -1883,6 +1968,7 @@ export function backProjectAndFillMeshColors(
       camPosY: cameraWorldMatrix[13],
       camPosZ: cameraWorldMatrix[14],
       erodedModelMask,
+      erodedModelMask1Px,
       readPixels: pixelCount,
       skippedBackground,
       skippedSilhouetteEdge,
@@ -1973,83 +2059,124 @@ export function backProjectAndFillMeshColors(
       candViewIdx[j + 1] = keyV;
     }
 
-    for (let ci = 0; ci < candCount; ci++) {
-      const pv = preparedViews[candViewIdx[ci]];
-      const m = pv.cameraMatrix;
-      const clipX = m[0] * centX + m[4] * centY + m[8] * centZ + m[12];
-      const clipY = m[1] * centX + m[5] * centY + m[9] * centZ + m[13];
-      const clipZ = m[2] * centX + m[6] * centY + m[10] * centZ + m[14];
-      const clipW = m[3] * centX + m[7] * centY + m[11] * centZ + m[15];
-      if (clipW <= 1e-6) continue;
+    // Two-tier silhouette mask sampling:
+    // - Tier 0: strict 2 px eroded mask (safest, zero silhouette halo on main body surfaces)
+    // - Tier 1 (only if Tier 0 missed every view): 1 px eroded mask for thin straps/fingers/hair tips
+    //   (still blocks the outermost 1 px anti-aliased silhouette rim, and rejects near-background halos)
+    const THIN_FALLBACK_HALO_TOL = 20;
+    let assignedTri = false;
 
-      const invW = 1 / clipW;
-      const ndcX = clipX * invW;
-      const ndcY = clipY * invW;
-      const ndcZ = clipZ * invW;
-      if (ndcX < -1 || ndcX > 1 || ndcY < -1 || ndcY > 1 || ndcZ < -1 || ndcZ > 1) {
-        continue;
-      }
+    for (let maskTier = 0; maskTier < 2 && !assignedTri; maskTier++) {
+      for (let ci = 0; ci < candCount; ci++) {
+        const pv = preparedViews[candViewIdx[ci]];
+        const m = pv.cameraMatrix;
+        const clipX = m[0] * centX + m[4] * centY + m[8] * centZ + m[12];
+        const clipY = m[1] * centX + m[5] * centY + m[9] * centZ + m[13];
+        const clipZ = m[2] * centX + m[6] * centY + m[10] * centZ + m[14];
+        const clipW = m[3] * centX + m[7] * centY + m[11] * centZ + m[15];
+        if (clipW <= 1e-6) continue;
 
-      const px = Math.floor((ndcX * 0.5 + 0.5) * pv.width);
-      const py = Math.floor((0.5 - 0.5 * ndcY) * pv.height);
-      if (px < 0 || px >= pv.width || py < 0 || py >= pv.height) continue;
-
-      const pIdx = py * pv.width + px;
-      // Check eroded (2 px) model mask and painted image
-      if (pv.erodedModelMask[pIdx] === 0) continue;
-      const rgbaOff = pIdx * 4;
-      if (
-        isBackgroundRgb(
-          pv.rgba[rgbaOff],
-          pv.rgba[rgbaOff + 1],
-          pv.rgba[rgbaOff + 2],
-          pv.backgroundRgb
-        )
-      ) {
-        continue;
-      }
-
-      // Depth/occlusion check against stored capture depth buffer
-      const fragDepth = ndcZ * 0.5 + 0.5;
-      const hitTriId = pv.idBuffer[pIdx];
-      if (hitTriId !== t + 1) {
-        if (pv.depthBuffer) {
-          if (fragDepth > pv.depthBuffer[pIdx] + DEPTH_OCCLUSION_EPS) {
-            continue;
-          }
-        } else if (hitTriId === 0) {
+        const invW = 1 / clipW;
+        const ndcX = clipX * invW;
+        const ndcY = clipY * invW;
+        const ndcZ = clipZ * invW;
+        if (ndcX < -1 || ndcX > 1 || ndcY < -1 || ndcY > 1 || ndcZ < -1 || ndcZ > 1) {
           continue;
         }
+
+        const px = Math.floor((ndcX * 0.5 + 0.5) * pv.width);
+        const py = Math.floor((0.5 - 0.5 * ndcY) * pv.height);
+        if (px < 0 || px >= pv.width || py < 0 || py >= pv.height) continue;
+
+        const pIdx = py * pv.width + px;
+        if (maskTier === 0) {
+          if (pv.erodedModelMask[pIdx] === 0) continue;
+        } else {
+          if (pv.erodedModelMask1Px[pIdx] === 0) continue;
+        }
+
+        const rgbaOff = pIdx * 4;
+        if (
+          isBackgroundRgb(
+            pv.rgba[rgbaOff],
+            pv.rgba[rgbaOff + 1],
+            pv.rgba[rgbaOff + 2],
+            pv.backgroundRgb
+          )
+        ) {
+          continue;
+        }
+
+        // Depth/occlusion check against stored capture depth buffer.
+        // Slope-scaled tolerance in real millimetres: 0.15 mm base + one pixel of depth change
+        // at this triangle's viewing angle (never looser than the legacy DEPTH_OCCLUSION_EPS),
+        // so thin covered layers (skin under straps/sash, wrist under bracelets) stay hidden.
+        const fragDepth = ndcZ * 0.5 + 0.5;
+        const hitTriId = pv.idBuffer[pIdx];
+        if (hitTriId !== t + 1) {
+          if (pv.depthBuffer) {
+            let depthEps = DEPTH_OCCLUSION_EPS;
+            if (pv.depthPerMm > 0 && pv.pixelMm > 0) {
+              const facing = Math.max(0.2, Math.min(1, candDot[ci]));
+              const tanTheta = Math.sqrt(Math.max(0, 1 - facing * facing)) / facing;
+              const epsMm = DEPTH_OCCLUSION_BASE_MM + pv.pixelMm * (1 + tanTheta);
+              depthEps = Math.min(DEPTH_OCCLUSION_EPS, epsMm * pv.depthPerMm);
+            }
+            if (fragDepth > pv.depthBuffer[pIdx] + depthEps) {
+              continue;
+            }
+          } else if (hitTriId === 0) {
+            continue;
+          }
+        }
+
+        // Angle-gated agreement guard: only reject a split 3x3 boundary window when the next
+        // candidate view also has a strong facing angle (never trade a head-on view for a grazing view).
+        const allowReject =
+          maskTier === 0 &&
+          ci < candCount - 1 &&
+          candDot[ci + 1] >= Math.max(0.45, candDot[ci] * 0.65);
+
+        // Winning view found: sample 3x3 OKLab neighborhood median from this single view only
+        const sample = sampleOklab3x3MedianRgb(
+          pv.rgba,
+          pv.width,
+          pv.height,
+          px,
+          py,
+          pv.backgroundRgb,
+          allowReject
+        );
+        if (!sample) continue;
+
+        // In thin-feature fallback tiers (1 px / raw edge), reject near-background anti-aliased halos
+        if (maskTier > 0) {
+          const bgDist = Math.max(
+            Math.abs(sample.r - pv.backgroundRgb[0]),
+            Math.abs(sample.g - pv.backgroundRgb[1]),
+            Math.abs(sample.b - pv.backgroundRgb[2])
+          );
+          if (bgDist <= THIN_FALLBACK_HALO_TOL) continue;
+        }
+
+        const o3 = t * 3;
+        rawColors[o3] = sample.r;
+        rawColors[o3 + 1] = sample.g;
+        rawColors[o3 + 2] = sample.b;
+        filledColors[o3] = sample.r;
+        filledColors[o3 + 1] = sample.g;
+        filledColors[o3 + 2] = sample.b;
+        rawAssigned[t] = 1;
+        rawSourceViewIdx[t] = candViewIdx[ci];
+        triStatus[t] = 1;
+        sampleCounts[t] = sample.count;
+        assignedCount++;
+        pv.assignedTriCount++;
+        pv.acceptedPixels += sample.count;
+        totalAcceptedPixels += sample.count;
+        assignedTri = true;
+        break;
       }
-
-      // Winning view found: sample 3x3 OKLab neighborhood median from this single view only
-      const sample = sampleOklab3x3MedianRgb(
-        pv.rgba,
-        pv.width,
-        pv.height,
-        px,
-        py,
-        pv.backgroundRgb,
-        ci < candCount - 1
-      );
-      if (!sample) continue;
-
-      const o3 = t * 3;
-      rawColors[o3] = sample.r;
-      rawColors[o3 + 1] = sample.g;
-      rawColors[o3 + 2] = sample.b;
-      filledColors[o3] = sample.r;
-      filledColors[o3 + 1] = sample.g;
-      filledColors[o3 + 2] = sample.b;
-      rawAssigned[t] = 1;
-      rawSourceViewIdx[t] = candViewIdx[ci];
-      triStatus[t] = 1;
-      sampleCounts[t] = sample.count;
-      assignedCount++;
-      pv.assignedTriCount++;
-      pv.acceptedPixels += sample.count;
-      totalAcceptedPixels += sample.count;
-      break;
     }
   }
 
