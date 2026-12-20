@@ -42,7 +42,7 @@ function triggerDownload(blob: Blob, filename: string) {
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({
@@ -65,6 +65,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         meshData.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') ||
           'snapmaker_u1_model'
       );
+      setExportError(null);
+      setExportStatus(null);
     }
   }, [isOpen, meshData.name]);
   const [autoRepairOnExport, setAutoRepairOnExport] = useState(true);
@@ -75,6 +77,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [stlFormat, setStlFormat] = useState<'binary' | 'ascii'>('binary');
   const [separateStlPerColor, setSeparateStlPerColor] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   const u1Adaptation = useMemo(
     () => adaptPrintSettingsForSnapmakerU1(importedPrintSettings, toolheads),
@@ -110,10 +114,21 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     return prepared;
   };
 
+  const yieldToUi = () => new Promise<void>((resolve) => setTimeout(resolve, 30));
+
   const handleExport3MF = async () => {
     setBusy(true);
+    setExportError(null);
+    setExportStatus(
+      autoRepairOnExport
+        ? `Repairing & preparing ${totalTris.toLocaleString()} triangles...`
+        : `Packing ${totalTris.toLocaleString()} triangles into .3MF...`
+    );
+    await yieldToUi();
     try {
       const prepared = getPreparedMesh();
+      setExportStatus(`Compressing ${safeBase}.3mf...`);
+      await yieldToUi();
       const blob = await export3MF(prepared, toolheads, {
         centerOnBuildPlate: centerOnBed,
         includeProjectSettings: embedU1Profile,
@@ -121,16 +136,26 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         transferPrintSettings,
       });
       triggerDownload(blob, `${safeBase}.3mf`);
-      onStatusToast(`Exported ${safeBase}.3mf (Snapmaker U1 4-Toolhead Ready)`);
+      const sizeMb = (blob.size / (1024 * 1024)).toFixed(1);
+      const okMsg = `Exported ${safeBase}.3mf (${sizeMb} MB — Snapmaker U1 4-Toolhead Ready)`;
+      setExportStatus(okMsg);
+      onStatusToast(okMsg);
     } catch (err) {
-      onStatusToast(`3MF export failed: ${(err as Error).message}`);
+      const msg = (err as Error)?.message || String(err);
+      console.error('[ExportModal] 3MF export failed:', err);
+      setExportStatus(null);
+      setExportError(`3MF export failed: ${msg}`);
+      onStatusToast(`3MF export failed: ${msg}`);
     } finally {
       setBusy(false);
     }
   };
 
-  const handleExportSTL = () => {
+  const handleExportSTL = async () => {
     setBusy(true);
+    setExportError(null);
+    setExportStatus(`Preparing ${safeBase}.stl...`);
+    await yieldToUi();
     try {
       const prepared = getPreparedMesh();
       if (separateStlPerColor) {
@@ -143,21 +168,31 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             );
           }, idx * 180);
         });
-        onStatusToast(
-          `Exported ${parts.length} aligned STL files (${parts.map((p) => p.filename).join(', ')})`
-        );
+        const okMsg = `Exported ${parts.length} aligned STL files (${parts.map((p) => p.filename).join(', ')})`;
+        setExportStatus(okMsg);
+        onStatusToast(okMsg);
       } else if (stlFormat === 'binary') {
         const buf = exportBinarySTL(prepared);
         triggerDownload(
           new Blob([buf], { type: 'application/octet-stream' }),
           `${safeBase}.stl`
         );
-        onStatusToast(`Exported unified Binary STL: ${safeBase}.stl`);
+        const okMsg = `Exported unified Binary STL: ${safeBase}.stl`;
+        setExportStatus(okMsg);
+        onStatusToast(okMsg);
       } else {
         const ascii = exportAsciiSTL(prepared);
         triggerDownload(new Blob([ascii], { type: 'text/plain' }), `${safeBase}.stl`);
-        onStatusToast(`Exported unified ASCII STL: ${safeBase}.stl`);
+        const okMsg = `Exported unified ASCII STL: ${safeBase}.stl`;
+        setExportStatus(okMsg);
+        onStatusToast(okMsg);
       }
+    } catch (err) {
+      const msg = (err as Error)?.message || String(err);
+      console.error('[ExportModal] STL export failed:', err);
+      setExportStatus(null);
+      setExportError(`STL export failed: ${msg}`);
+      onStatusToast(`STL export failed: ${msg}`);
     } finally {
       setBusy(false);
     }
@@ -363,6 +398,19 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </div>
           )}
 
+          {exportError && (
+            <div className="mb-3 rounded border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-300 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-red-400" />
+              <span>{exportError}</span>
+            </div>
+          )}
+          {!exportError && exportStatus && (
+            <div className="mb-3 rounded border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-200 flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-cyan-400" />
+              <span>{exportStatus}</span>
+            </div>
+          )}
+
           {/* Primary 3MF vs STL Export Cards */}
           <div className="export-actions-grid">
             <div className="export-card export-card-primary">
@@ -384,7 +432,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                 onClick={handleExport3MF}
               >
                 <Download className="w-4 h-4" />
-                Download {safeBase}.3mf
+                {busy ? 'Exporting .3MF...' : `Download ${safeBase}.3mf`}
               </button>
             </div>
 

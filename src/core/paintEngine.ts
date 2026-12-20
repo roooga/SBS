@@ -178,7 +178,8 @@ export function collectSmartFillTriangles(
   bvh: MeshBVH | null = null,
   partBorders: Uint8Array | null = null,
   cutSegments: Float32Array | null = null,
-  allowedMask: Uint8Array | null = null
+  allowedMask: Uint8Array | null = null,
+  fillEnclosedHoles: boolean = false
 ): Int32Array {
   const triCount = topology.triCount;
   if (startTri < 0 || startTri >= triCount) return new Int32Array(0);
@@ -355,6 +356,273 @@ export function collectSmartFillTriangles(
     }
   }
 
+  if (fillEnclosedHoles && fillMode === 'angle' && tail > 0) {
+    const shellSize = topology.shellSizes[startShell] ?? triCount;
+    const remainingInShell = shellSize - tail;
+    if (remainingInShell > 0) {
+      // Phase 1: Topological Morphological Closing (Dilate R rings -> Erode R rings).
+      // Bridges narrow cracks/crevices up to 2*R triangles wide (even when they open at one end
+      // to the exterior) while shrinking smooth outer borders back by the exact same R rings (0 net creep).
+      const CLOSE_RINGS = 3;
+      const dilated = new Uint8Array(visited);
+      const addedDuringDilate: number[] = [];
+      let dilateFrontier: number[] = [];
+
+      const canIncludeTri = (nb: number) =>
+        (!allowedMask || allowedMask[nb] !== 0) &&
+        (!faceParts || faceParts[nb] === startPart) &&
+        topology.triShellId[nb] === startShell;
+
+      // Seed ring 0 from currently selected boundary triangles
+      for (let i = 0; i < tail; i++) {
+        const curr = queue[i];
+        const nBase = curr * 3;
+        let hasUnselectedNb = false;
+        for (let k = 0; k < 3; k++) {
+          const nb = topology.triNeighborsFlat[nBase + k];
+          if (nb === -1) break;
+          if (!dilated[nb]) {
+            hasUnselectedNb = true;
+            break;
+          }
+        }
+        if (!hasUnselectedNb && topology.extraNeighbors) {
+          const ex = topology.extraNeighbors.get(curr);
+          if (ex) {
+            for (let ei = 0; ei < ex.length; ei++) {
+              if (!dilated[ex[ei]]) {
+                hasUnselectedNb = true;
+                break;
+              }
+            }
+          }
+        }
+        if (hasUnselectedNb) dilateFrontier.push(curr);
+      }
+
+      // Dilate outward by CLOSE_RINGS rings
+      for (let ring = 0; ring < CLOSE_RINGS && dilateFrontier.length > 0; ring++) {
+        const nextFrontier: number[] = [];
+        for (let i = 0; i < dilateFrontier.length; i++) {
+          const curr = dilateFrontier[i];
+          const nBase = curr * 3;
+          for (let k = 0; k < 3; k++) {
+            const nb = topology.triNeighborsFlat[nBase + k];
+            if (nb === -1) break;
+            if (!dilated[nb] && canIncludeTri(nb)) {
+              dilated[nb] = 1;
+              addedDuringDilate.push(nb);
+              nextFrontier.push(nb);
+            }
+          }
+          if (topology.extraNeighbors) {
+            const ex = topology.extraNeighbors.get(curr);
+            if (ex) {
+              for (let ei = 0; ei < ex.length; ei++) {
+                const nb = ex[ei];
+                if (!dilated[nb] && canIncludeTri(nb)) {
+                  dilated[nb] = 1;
+                  addedDuringDilate.push(nb);
+                  nextFrontier.push(nb);
+                }
+              }
+            }
+          }
+        }
+        dilateFrontier = nextFrontier;
+      }
+
+      // Erode inward by CLOSE_RINGS rings from the outer boundary of `dilated` (only eroding
+      // triangles that were added during dilation — original selected triangles are never removed).
+      if (addedDuringDilate.length > 0) {
+        let erodeFrontier: number[] = [];
+        const erodedMark = new Uint8Array(triCount);
+
+        const isOuterDilated = (tri: number) => {
+          const nBase = tri * 3;
+          for (let k = 0; k < 3; k++) {
+            const nb = topology.triNeighborsFlat[nBase + k];
+            if (nb === -1) break;
+            if (!dilated[nb]) return true;
+          }
+          if (topology.extraNeighbors) {
+            const ex = topology.extraNeighbors.get(tri);
+            if (ex) {
+              for (let ei = 0; ei < ex.length; ei++) {
+                if (!dilated[ex[ei]]) return true;
+              }
+            }
+          }
+          return false;
+        };
+
+        for (let i = 0; i < addedDuringDilate.length; i++) {
+          const tri = addedDuringDilate[i];
+          if (isOuterDilated(tri)) {
+            erodedMark[tri] = 1;
+            erodeFrontier.push(tri);
+          }
+        }
+
+        for (let ring = 0; ring < CLOSE_RINGS && erodeFrontier.length > 0; ring++) {
+          for (let i = 0; i < erodeFrontier.length; i++) {
+            dilated[erodeFrontier[i]] = 0;
+          }
+          if (ring === CLOSE_RINGS - 1) break;
+          const nextErode: number[] = [];
+          for (let i = 0; i < erodeFrontier.length; i++) {
+            const curr = erodeFrontier[i];
+            const nBase = curr * 3;
+            for (let k = 0; k < 3; k++) {
+              const nb = topology.triNeighborsFlat[nBase + k];
+              if (nb === -1) break;
+              if (dilated[nb] && !visited[nb] && !erodedMark[nb]) {
+                erodedMark[nb] = 1;
+                nextErode.push(nb);
+              }
+            }
+            if (topology.extraNeighbors) {
+              const ex = topology.extraNeighbors.get(curr);
+              if (ex) {
+                for (let ei = 0; ei < ex.length; ei++) {
+                  const nb = ex[ei];
+                  if (dilated[nb] && !visited[nb] && !erodedMark[nb]) {
+                    erodedMark[nb] = 1;
+                    nextErode.push(nb);
+                  }
+                }
+              }
+            }
+          }
+          erodeFrontier = nextErode;
+        }
+
+        // Commit surviving dilated triangles (narrow crevices/cracks that closed shut)
+        for (let i = 0; i < addedDuringDilate.length; i++) {
+          const tri = addedDuringDilate[i];
+          if (dilated[tri] && !visited[tri]) {
+            visited[tri] = 1;
+            queue[tail++] = tri;
+          }
+        }
+      }
+
+      // Phase 2: Fill any connected unselected pocket completely surrounded by the selected region
+      // (including pockets whose narrow neck was just zipped shut in Phase 1).
+      const remainingAfterZip = shellSize - tail;
+      const maxHoleSize =
+        remainingAfterZip > 0
+          ? Math.min(
+              Math.max(tail * 4, 256),
+              Math.floor(remainingAfterZip * 0.45),
+              50000
+            )
+          : 0;
+      if (maxHoleSize > 0) {
+        // 0 = unvisited, 1 = selected, 2 = known exterior (aborted), 3 = exploring current pocket
+        const holeState = new Uint8Array(visited);
+        const holeQueue = new Int32Array(maxHoleSize + 1);
+        const initialTail = tail;
+
+        const tryFillPocketFromSeed = (seed: number) => {
+          if (holeState[seed] !== 0) return;
+          if (allowedMask && allowedMask[seed] === 0) return;
+          if (faceParts && faceParts[seed] !== startPart) return;
+          if (topology.triShellId[seed] !== startShell) return;
+
+          let hHead = 0;
+          let hTail = 0;
+          holeQueue[hTail++] = seed;
+          holeState[seed] = 3;
+          let isExterior = false;
+
+          while (hHead < hTail && !isExterior) {
+            const c = holeQueue[hHead++];
+            const nbBase = c * 3;
+            for (let k = 0; k < 3; k++) {
+              const nb = topology.triNeighborsFlat[nbBase + k];
+              if (nb === -1) break;
+              const st = holeState[nb];
+              if (st === 1 || st === 3) continue;
+              if (
+                st === 2 ||
+                (allowedMask && allowedMask[nb] === 0) ||
+                (faceParts && faceParts[nb] !== startPart) ||
+                topology.triShellId[nb] !== startShell
+              ) {
+                isExterior = true;
+                break;
+              }
+              if (hTail >= maxHoleSize) {
+                isExterior = true;
+                break;
+              }
+              holeState[nb] = 3;
+              holeQueue[hTail++] = nb;
+            }
+            if (!isExterior && topology.extraNeighbors) {
+              const ex = topology.extraNeighbors.get(c);
+              if (ex) {
+                for (let ei = 0; ei < ex.length; ei++) {
+                  const nb = ex[ei];
+                  const st = holeState[nb];
+                  if (st === 1 || st === 3) continue;
+                  if (
+                    st === 2 ||
+                    (allowedMask && allowedMask[nb] === 0) ||
+                    (faceParts && faceParts[nb] !== startPart) ||
+                    topology.triShellId[nb] !== startShell
+                  ) {
+                    isExterior = true;
+                    break;
+                  }
+                  if (hTail >= maxHoleSize) {
+                    isExterior = true;
+                    break;
+                  }
+                  holeState[nb] = 3;
+                  holeQueue[hTail++] = nb;
+                }
+              }
+            }
+          }
+
+          if (isExterior) {
+            for (let i = 0; i < hTail; i++) {
+              holeState[holeQueue[i]] = 2;
+            }
+          } else {
+            for (let i = 0; i < hTail; i++) {
+              const tri = holeQueue[i];
+              holeState[tri] = 1;
+              visited[tri] = 1;
+              queue[tail++] = tri;
+            }
+          }
+        };
+
+        for (let i = 0; i < initialTail; i++) {
+          const curr = queue[i];
+          const nBase = curr * 3;
+          for (let k = 0; k < 3; k++) {
+            const nb = topology.triNeighborsFlat[nBase + k];
+            if (nb === -1) break;
+            if (holeState[nb] === 0) tryFillPocketFromSeed(nb);
+          }
+          if (topology.extraNeighbors) {
+            const extra = topology.extraNeighbors.get(curr);
+            if (extra) {
+              for (let ei = 0; ei < extra.length; ei++) {
+                const nb = extra[ei];
+                if (holeState[nb] === 0) tryFillPocketFromSeed(nb);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   return queue.subarray(0, tail);
 }
 
@@ -375,7 +643,8 @@ export function smartFillByAngle(
   bvh: MeshBVH | null = null,
   partBorders: Uint8Array | null = null,
   cutSegments: Float32Array | null = null,
-  allowedMask: Uint8Array | null = null
+  allowedMask: Uint8Array | null = null,
+  fillEnclosedHoles: boolean = false
 ): { changed: boolean; paintedCount: number } {
   const region = collectSmartFillTriangles(
     mesh,
@@ -389,7 +658,8 @@ export function smartFillByAngle(
     bvh,
     partBorders,
     cutSegments,
-    allowedMask
+    allowedMask,
+    fillEnclosedHoles
   );
 
   const { slots, manual } = ensureModelSlotArrays(mesh);

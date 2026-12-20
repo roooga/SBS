@@ -603,6 +603,7 @@ export function App() {
   const [fillMode, setFillMode] = useState<SmartFillMode>('part');
   const [fillAngleThreshold, setFillAngleThreshold] = useState(35);
   const [fillMatchColor, setFillMatchColor] = useState(false);
+  const [fillEnclosedHoles, setFillEnclosedHoles] = useState(false);
 
   // Range Paint Bands (preserved independently per X / Y / Z axis)
   const [rangeAxis, setRangeAxis] = useState<RangeAxis>('z');
@@ -4331,6 +4332,7 @@ export function App() {
               fillMode={fillMode}
               fillAngleThreshold={fillAngleThreshold}
               fillMatchColor={fillMatchColor}
+              fillEnclosedHoles={fillEnclosedHoles}
               showBuildPlate={showBuildPlate}
               showBuildVolume={showBuildVolume}
               showWireframe={showWireframe}
@@ -4918,6 +4920,16 @@ export function App() {
                   />
                   <span>Stop at existing toolhead boundary</span>
                 </label>
+                {fillMode === 'angle' && (
+                  <label className="cad-checkbox">
+                    <input
+                      type="checkbox"
+                      checked={fillEnclosedHoles}
+                      onChange={(e) => setFillEnclosedHoles(e.target.checked)}
+                    />
+                    <span>Fill enclosed areas inside selection</span>
+                  </label>
+                )}
               </div>
             )}
 

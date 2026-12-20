@@ -5136,16 +5136,19 @@ describe('Smart Fill By Angle Cursor Area Selection', () => {
     const repaired = repairMeshData(combinedMesh).repaired;
     expect(repaired.faceToolheads.length).toBe(totalTris);
 
-    // 2. export3MF must emit two separate object files and two <item> build entries
+    // 2. export3MF must emit two separate object files as <component> children of a single
+    //    assembled <item> so Snapmaker Orca preserves exact relative Z-heights (no sinking into base)
     const blob = await export3MF(repaired, DEFAULT_TOOLHEADS, { centerOnBuildPlate: true });
     const buf = await blob.arrayBuffer();
     const zip = await JSZip.loadAsync(buf);
     expect(zip.file('3D/Objects/object_1.model')).not.toBeNull();
     expect(zip.file('3D/Objects/object_2.model')).not.toBeNull();
     const rootXml = await zip.file('3D/3dmodel.model')!.async('string');
-    expect(rootXml).toContain('HeroModel');
-    expect(rootXml).toContain('SmallBase');
-    expect((rootXml.match(/<item\b/g) ?? []).length).toBe(2);
+    expect((rootXml.match(/<component\b/g) ?? []).length).toBe(2);
+    expect((rootXml.match(/<item\b/g) ?? []).length).toBe(1);
+    const settingsXml = await zip.file('Metadata/model_settings.config')!.async('string');
+    expect(settingsXml).toContain('HeroModel');
+    expect(settingsXml).toContain('SmallBase');
 
     // 3. Round-trip parse3MF recovers both models with exact triangle counts and preserved names
     const reimported = await parse3MF(buf, 'DualPlate.3mf');
@@ -5348,8 +5351,97 @@ describe('Smart Fill By Angle Cursor Area Selection', () => {
       width: sz,
       height: sz,
     }]);
-    // Covering strap is sampled directly; the 1 mm hidden layer is NOT directly sampled through it
+    // Covering strap is sampled directly; the 0.6 mm hidden layer is NOT directly sampled through it
     expect(proj.rawAssigned[1]).toBe(1);
     expect(proj.rawAssigned[0]).toBe(0);
+  });
+
+  it('Smart Fill By Angle fills enclosed interior pockets only when fillEnclosedHoles is enabled', () => {
+    // 10x10 grid (200 tris):
+    // - Outer 2-ring frame (rows/cols 0..1 and 8..9) slopes steeply downward (z = -4 at border)
+    // - Inner 6x6 flat plateau (rows/cols 2..7, z = 0) except center 2x2 (rows/cols 4..5) which is a raised pyramid peak (z = 4)
+    const cols = 10, rows = 10;
+    const zAt = (r: number, c: number) => {
+      if (r === 5 && c === 5) return 4; // center peak -> tilts the 4 surrounding quads (8 tris) past 15 deg
+      if (r <= 1 || r >= 9 || c <= 1 || c >= 9) return -4; // steep outer border around the plateau
+      return 0;
+    };
+    const pos: number[] = [];
+    const th: number[] = [];
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const z00 = zAt(r, c), z10 = zAt(r, c + 1), z11 = zAt(r + 1, c + 1), z01 = zAt(r + 1, c);
+        pos.push(c, r, z00, c + 1, r, z10, c + 1, r + 1, z11);
+        pos.push(c, r, z00, c + 1, r + 1, z11, c, r + 1, z01);
+        th.push(0, 0);
+      }
+    }
+    const mesh = {
+      name: 'EnclosedPocketGrid',
+      positions: new Float32Array(pos),
+      faceToolheads: new Uint8Array(th),
+    };
+    const topo = analyzeTopology(mesh.positions);
+    const normals = computePerTriangleNormals(mesh.positions);
+    // Start on a flat plateau triangle at (r=2, c=2)
+    const startTri = (2 * cols + 2) * 2;
+    // Center tilted peak triangle at (r=4, c=4)
+    const holeTri = (4 * cols + 4) * 2;
+    // Exterior triangle at (r=0, c=0)
+    const exteriorTri = 0;
+
+    const withoutFill = collectSmartFillTriangles(
+      mesh, topo, normals, startTri, 15, false, 'angle', 82, null, null, null, null, false
+    );
+    const withFill = collectSmartFillTriangles(
+      mesh, topo, normals, startTri, 15, false, 'angle', 82, null, null, null, null, true
+    );
+
+    const setWithout = new Set(withoutFill);
+    const setWith = new Set(withFill);
+
+    expect(setWithout.has(startTri)).toBe(true);
+    expect(setWithout.has(holeTri)).toBe(false);
+    expect(setWithout.has(exteriorTri)).toBe(false);
+
+    expect(setWith.has(startTri)).toBe(true);
+    expect(setWith.has(holeTri)).toBe(true);
+    expect(setWith.has(exteriorTri)).toBe(false);
+    expect(withFill.length).toBeGreaterThan(withoutFill.length);
+
+    // Also verify narrow 1-quad-wide steep crevices that open to the exterior get zipped shut
+    // without creeping into the flat exterior border!
+    const zCrevice = (r: number, c: number) => {
+      if (r <= 1 || r >= 9 || c <= 1 || c >= 9) return -4; // steep exterior frame
+      if (c === 5 && r <= 5) return -3; // narrow steep crevice cutting from bottom border up into plateau
+      return 0;
+    };
+    const posC: number[] = [];
+    const thC: number[] = [];
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const z00 = zCrevice(r, c), z10 = zCrevice(r, c + 1), z11 = zCrevice(r + 1, c + 1), z01 = zCrevice(r + 1, c);
+        posC.push(c, r, z00, c + 1, r, z10, c + 1, r + 1, z11);
+        posC.push(c, r, z00, c + 1, r + 1, z11, c, r + 1, z01);
+        thC.push(0, 0);
+      }
+    }
+    const creviceMesh = {
+      name: 'CreviceGrid',
+      positions: new Float32Array(posC),
+      faceToolheads: new Uint8Array(thC),
+    };
+    const creviceTopo = analyzeTopology(creviceMesh.positions);
+    const creviceNormals = computePerTriangleNormals(creviceMesh.positions);
+    const creviceTipTri = (5 * cols + 5) * 2;
+    const creviceWithout = new Set(
+      collectSmartFillTriangles(creviceMesh, creviceTopo, creviceNormals, startTri, 15, false, 'angle', 82, null, null, null, null, false)
+    );
+    const creviceWith = new Set(
+      collectSmartFillTriangles(creviceMesh, creviceTopo, creviceNormals, startTri, 15, false, 'angle', 82, null, null, null, null, true)
+    );
+    expect(creviceWithout.has(creviceTipTri)).toBe(false);
+    expect(creviceWith.has(creviceTipTri)).toBe(true);
+    expect(creviceWith.has(exteriorTri)).toBe(false);
   });
 });

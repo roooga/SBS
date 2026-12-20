@@ -104,22 +104,29 @@ function collectCleanExportTriangles(
   return { keptTris, usedSlotIds };
 }
 
-function serializeExportTrianglesXml(
+function appendExportTrianglesXmlChunks(
+  chunks: string[],
   keptTris: readonly KeptExportTri[],
-  inUseSlots: readonly ToolheadSlot[]
-): string {
+  inUseSlots: readonly ToolheadSlot[],
+  distinctP1Out?: Set<number>
+): void {
   const slotToMatIdx = new Map<number, number>();
   inUseSlots.forEach((slot, idx) => slotToMatIdx.set(slot.id, idx));
 
-  const trianglesLines = new Array<string>(keptTris.length);
-  for (let i = 0; i < keptTris.length; i++) {
-    const tri = keptTris[i];
-    const matIdx = slotToMatIdx.get(tri.th) ?? 0;
-    const paintCode = SLICER_PAINT_COLOR_CODES[tri.th] ?? '4';
-    trianglesLines[i] =
-      `          <triangle v1="${tri.v1}" v2="${tri.v2}" v3="${tri.v3}" pid="1" p1="${matIdx}" p2="${matIdx}" p3="${matIdx}" paint_color="${paintCode}" slic3rpe:mmu_segmentation="${paintCode}" />`;
+  const CHUNK_LINES = 50000;
+  for (let start = 0; start < keptTris.length; start += CHUNK_LINES) {
+    const end = Math.min(keptTris.length, start + CHUNK_LINES);
+    const lines = new Array<string>(end - start);
+    for (let i = start; i < end; i++) {
+      const tri = keptTris[i];
+      const matIdx = slotToMatIdx.get(tri.th) ?? 0;
+      if (distinctP1Out) distinctP1Out.add(matIdx);
+      const paintCode = SLICER_PAINT_COLOR_CODES[tri.th] ?? '4';
+      lines[i - start] =
+        `<triangle v1="${tri.v1}" v2="${tri.v2}" v3="${tri.v3}" pid="1" p1="${matIdx}" p2="${matIdx}" p3="${matIdx}" paint_color="${paintCode}" slic3rpe:mmu_segmentation="${paintCode}" />`;
+    }
+    chunks.push(lines.join('\n'), '\n');
   }
-  return trianglesLines.join('\n');
 }
 
 function formatCoord(val: number): string {
@@ -303,13 +310,13 @@ export async function export3MF(
     name: string;
     path: string;
     keptTriCount: number;
-    objectXml: string;
+    objectBlob: Blob;
   }
 
   const builtObjects: BuiltExportObject[] = [];
   const distinctP1Values = new Set<number>();
-  const p1CheckRegex = /<triangle\b[^>]*\bp1="(\d+)"/g;
   const totalExportObjects = preparedGroups.length;
+  const VERT_CHUNK_LINES = 50000;
 
   for (let idx = 0; idx < totalExportObjects; idx++) {
     const { grp, uniquePositions, uniqueVertCount, keptTris } = preparedGroups[idx];
@@ -320,21 +327,11 @@ export async function export3MF(
     // For single-object export (N=1), partObjId=1 and wrapperId=2 (unchanged).
     const partObjId = idx + 1;
     const wrapperId = totalExportObjects + idx + 1;
-    const trianglesXml = serializeExportTrianglesXml(keptTris, inUseSlots);
     const keptTriCount = keptTris.length;
 
-    const verticesLines = new Array<string>(uniqueVertCount);
-    for (let i = 0; i < uniqueVertCount; i++) {
-      const o = i * 3;
-      const vx = formatCoord(uniquePositions[o] - shiftX);
-      const vy = formatCoord(uniquePositions[o + 1] - shiftY);
-      const rawZ = uniquePositions[o + 2] - shiftZ;
-      const vz = formatCoord(options.centerOnBuildPlate && rawZ < 0 ? 0 : rawZ);
-      verticesLines[i] = `          <vertex x="${vx}" y="${vy}" z="${vz}" />`;
-    }
-    const verticesXml = verticesLines.join('\n');
-
-    const objectXml = `<?xml version="1.0" encoding="UTF-8"?>
+    // Build object XML as chunked Blob parts so 3M-10M+ triangle models never hit V8's ~512 MB max string length.
+    const xmlChunks: string[] = [
+      `<?xml version="1.0" encoding="UTF-8"?>
 <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" xmlns:slic3rpe="http://schemas.slic3r.org/3mf/2017/06" requiredextensions="p">
   <metadata name="BambuStudio:3mfVersion">1</metadata>
   <metadata name="slic3rpe:Version3mf">1</metadata>
@@ -345,23 +342,36 @@ ${baseMaterialsXml}
     <object id="${partObjId}" p:UUID="${makeUuid(fileIndex * 10 + 1)}" name="${escapeXml(grp.name)}" type="model" pid="1" pindex="0">
       <mesh>
         <vertices>
-${verticesXml}
-        </vertices>
+`,
+    ];
+
+    for (let start = 0; start < uniqueVertCount; start += VERT_CHUNK_LINES) {
+      const end = Math.min(uniqueVertCount, start + VERT_CHUNK_LINES);
+      const vLines = new Array<string>(end - start);
+      for (let i = start; i < end; i++) {
+        const o = i * 3;
+        const vx = formatCoord(uniquePositions[o] - shiftX);
+        const vy = formatCoord(uniquePositions[o + 1] - shiftY);
+        const rawZ = uniquePositions[o + 2] - shiftZ;
+        const vz = formatCoord(options.centerOnBuildPlate && rawZ < 0 ? 0 : rawZ);
+        vLines[i - start] = `<vertex x="${vx}" y="${vy}" z="${vz}" />`;
+      }
+      xmlChunks.push(vLines.join('\n'), '\n');
+    }
+
+    xmlChunks.push(`        </vertices>
         <triangles>
-${trianglesXml}
-        </triangles>
+`);
+
+    appendExportTrianglesXmlChunks(xmlChunks, keptTris, inUseSlots, distinctP1Values);
+
+    xmlChunks.push(`        </triangles>
       </mesh>
     </object>
   </resources>
   <build/>
 </model>
-`;
-
-    p1CheckRegex.lastIndex = 0;
-    let p1Match: RegExpExecArray | null;
-    while ((p1Match = p1CheckRegex.exec(objectXml)) !== null) {
-      distinctP1Values.add(Number(p1Match[1]));
-    }
+`);
 
     builtObjects.push({
       fileIndex,
@@ -370,7 +380,7 @@ ${trianglesXml}
       name: grp.name,
       path: `/3D/Objects/object_${fileIndex}.model`,
       keptTriCount,
-      objectXml,
+      objectBlob: new Blob(xmlChunks, { type: 'application/xml' }),
     });
   }
 
@@ -393,23 +403,26 @@ ${modelRelsLines}
 </Relationships>
 `;
 
-  const rootObjectsXml = builtObjects
+  const assemblyWrapperId = totalExportObjects + 1;
+  const totalKeptTriCount = builtObjects.reduce((sum, o) => sum + o.keptTriCount, 0);
+
+  // Export all parts as <component> children of a single assembled <object> so Snapmaker Orca /
+  // Bambu Studio / OrcaSlicer preserves exact relative 3D Z-heights (never drops elevated parts
+  // like figures/wolves down to Z=0 inside the base) while keeping each part individually named.
+  const componentsXml = builtObjects
     .map(
       (obj) =>
-        `    <object id="${obj.wrapperId}" p:UUID="${makeUuid(obj.fileIndex * 10 + 2)}" name="${escapeXml(obj.name)}" type="model">
-      <components>
-        <component p:path="${obj.path}" objectid="${obj.partObjId}" p:UUID="${makeUuid(obj.fileIndex * 10 + 3)}" transform="1 0 0 0 1 0 0 0 1 0 0 0" />
-      </components>
-    </object>`
+        `        <component p:path="${obj.path}" objectid="${obj.partObjId}" p:UUID="${makeUuid(obj.fileIndex * 10 + 3)}" transform="1 0 0 0 1 0 0 0 1 0 0 0" />`
     )
     .join('\n');
 
-  const buildItemsXml = builtObjects
-    .map(
-      (obj) =>
-        `    <item objectid="${obj.wrapperId}" p:UUID="${makeUuid(obj.fileIndex * 10 + 4)}" transform="${buildTransform}" printable="1" />`
-    )
-    .join('\n');
+  const rootObjectsXml = `    <object id="${assemblyWrapperId}" p:UUID="${makeUuid(2)}" name="${escapeXml(safeName)}" type="model">
+      <components>
+${componentsXml}
+      </components>
+    </object>`;
+
+  const buildItemsXml = `    <item objectid="${assemblyWrapperId}" p:UUID="${makeUuid(4)}" transform="${buildTransform}" printable="1" />`;
 
   const rootModelXml = `<?xml version="1.0" encoding="UTF-8"?>
 <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" xmlns:slic3rpe="http://schemas.slic3r.org/3mf/2017/06" requiredextensions="p">
@@ -441,42 +454,25 @@ ${buildItemsXml}
     .map(([k, v]) => `    <metadata key="${escapeXml(k)}" value="${escapeXml(v)}" />`)
     .join('\n');
 
-  const modelSettingsObjectsXml = builtObjects
+  const modelSettingsPartsXml = builtObjects
     .map(
-      (obj) => `  <object id="${obj.wrapperId}">
-    <metadata key="name" value="${escapeXml(obj.name)}" />
-    <metadata key="extruder" value="1" />
-    <metadata key="face_count" value="${obj.keptTriCount}" />
-${objectOverridesXml ? `${objectOverridesXml}\n` : ''}    <part id="${obj.partObjId}" subtype="normal_part">
+      (obj) => `    <part id="${obj.partObjId}" subtype="normal_part">
       <metadata key="name" value="${escapeXml(obj.name)}" />
       <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1" />
       <metadata key="extruder" value="1" />
       <mesh_stat face_count="${obj.keptTriCount}" edges_fixed="0" degenerate_facets="0" facets_removed="0" facets_reversed="0" backwards_edges="0" />
-    </part>
-  </object>`
-    )
-    .join('\n');
-
-  const plateInstancesXml = builtObjects
-    .map(
-      (obj, idx) => `    <model_instance>
-      <metadata key="object_id" value="${obj.wrapperId}" />
-      <metadata key="instance_id" value="0" />
-      <metadata key="identify_id" value="${100 + idx}" />
-    </model_instance>`
-    )
-    .join('\n');
-
-  const assembleItemsXml = builtObjects
-    .map(
-      (obj) =>
-        `    <assemble_item object_id="${obj.wrapperId}" instance_id="0" transform="${buildTransform}" offset="0 0 0" />`
+    </part>`
     )
     .join('\n');
 
   const modelSettingsXml = `<?xml version="1.0" encoding="UTF-8"?>
 <config>
-${modelSettingsObjectsXml}
+  <object id="${assemblyWrapperId}">
+    <metadata key="name" value="${escapeXml(safeName)}" />
+    <metadata key="extruder" value="1" />
+    <metadata key="face_count" value="${totalKeptTriCount}" />
+${objectOverridesXml ? `${objectOverridesXml}\n` : ''}${modelSettingsPartsXml}
+  </object>
   <plate>
     <metadata key="plater_id" value="1" />
     <metadata key="plater_name" value="" />
@@ -484,10 +480,14 @@ ${modelSettingsObjectsXml}
     <metadata key="is_seq_print" value="false" />
     <metadata key="filament_map_mode" value="Auto" />
     <metadata key="filament_maps" value="1 2 3 4" />
-${plateInstancesXml}
+    <model_instance>
+      <metadata key="object_id" value="${assemblyWrapperId}" />
+      <metadata key="instance_id" value="0" />
+      <metadata key="identify_id" value="100" />
+    </model_instance>
   </plate>
   <assemble>
-${assembleItemsXml}
+    <assemble_item object_id="${assemblyWrapperId}" instance_id="0" transform="${buildTransform}" offset="0 0 0" />
   </assemble>
 </config>
 `;
@@ -495,22 +495,16 @@ ${assembleItemsXml}
   const includeProjectSettings = options.includeProjectSettings !== false;
   const projectSettingsJson = JSON.stringify(adaptedSettings.projectSettings, null, 4);
 
-  const slic3rObjectsXml = builtObjects
-    .map(
-      (obj) => `  <object id="${obj.wrapperId}" instances_count="1">
-    <metadata type="object" key="name" value="${escapeXml(obj.name)}" />
+  const slic3rModelConfig = `<?xml version="1.0" encoding="UTF-8"?>
+<objects>
+  <object id="${assemblyWrapperId}" instances_count="1">
+    <metadata type="object" key="name" value="${escapeXml(safeName)}" />
     <metadata type="object" key="extruder" value="1" />
     <metadata type="object" key="wipe_tower" value="${adaptedSettings.projectSettings.enable_prime_tower === '1' ? '1' : '0'}" />
     <metadata type="object" key="mmu_segmented" value="1" />
     <metadata type="object" key="snapmaker_u1_toolhead_colors" value="${escapeXml(filamentColorsCsv)}" />
     <metadata type="object" key="snapmaker_u1_toolhead_filaments" value="${escapeXml(filamentTypesCsv)}" />
-  </object>`
-    )
-    .join('\n');
-
-  const slic3rModelConfig = `<?xml version="1.0" encoding="UTF-8"?>
-<objects>
-${slic3rObjectsXml}
+  </object>
 </objects>
 `;
 
@@ -519,7 +513,7 @@ ${slic3rObjectsXml}
   zip.file('3D/_rels/3dmodel.model.rels', modelRelsXml);
   zip.file('3D/3dmodel.model', rootModelXml);
   for (const obj of builtObjects) {
-    zip.file(`3D/Objects/object_${obj.fileIndex}.model`, obj.objectXml);
+    zip.file(`3D/Objects/object_${obj.fileIndex}.model`, obj.objectBlob);
   }
   zip.file('Metadata/model_settings.config', modelSettingsXml);
   if (includeProjectSettings) {

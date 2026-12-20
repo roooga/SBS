@@ -73,6 +73,7 @@ interface Viewport3DProps {
   fillMode: SmartFillMode;
   fillAngleThreshold: number;
   fillMatchColor: boolean;
+  fillEnclosedHoles?: boolean;
   showBuildPlate: boolean;
   showBuildVolume: boolean;
   showWireframe: boolean;
@@ -464,6 +465,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
     fillMode,
     fillAngleThreshold,
     fillMatchColor,
+    fillEnclosedHoles = false,
     showBuildPlate,
     showBuildVolume,
     showWireframe,
@@ -1197,7 +1199,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
               bvhRef.current,
               null,
               null,
-              p.selectedModelMask
+              p.selectedModelMask,
+              Boolean(p.fillEnclosedHoles)
             );
             const changedMap = new Map<number, { prevSlot: number; prevManual: number }>();
             recordAndMutateTriangles(
@@ -1390,7 +1393,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
               topologyRef.current = analyzeTopology(p.meshData.positions);
             }
             if (topologyRef.current) {
-              const sig = `fill|${p.fillMode}|${hit.faceIndex}|${p.fillAngleThreshold}|${p.fillMatchColor}`;
+              const sig = `fill|${p.fillMode}|${hit.faceIndex}|${p.fillAngleThreshold}|${p.fillMatchColor}|${Boolean(p.fillEnclosedHoles)}`;
               if (lastPreviewFaceRef.current !== sig) {
                 lastPreviewFaceRef.current = sig;
                 const selected = smartFillFuncsRef.current.collectSmartFillTriangles(
@@ -1405,7 +1408,8 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
                   bvhRef.current,
                   null,
                   null,
-                  p.selectedModelMask
+                  p.selectedModelMask,
+                  Boolean(p.fillEnclosedHoles)
                 );
                 setPreviewTriangles(selected);
               }
@@ -2450,7 +2454,7 @@ export const Viewport3D: React.FC<Viewport3DProps> = (props) => {
       (attr.array as Float32Array).fill(0);
       attr.needsUpdate = true;
     }
-  }, [activeTool, activeToolhead, brushRadius, brushAngleFalloff, precisionEditMode, precisionBrushRadius, fillMode, fillAngleThreshold, fillMatchColor, selectedModelMask, pickModelMode, pickRangePoint, pickPlatePointMode]);
+  }, [activeTool, activeToolhead, brushRadius, brushAngleFalloff, precisionEditMode, precisionBrushRadius, fillMode, fillAngleThreshold, fillMatchColor, fillEnclosedHoles, selectedModelMask, pickModelMode, pickRangePoint, pickPlatePointMode]);
 
   // Sync CAD dimension overlays for picked Range Paint spans
   useEffect(() => {
