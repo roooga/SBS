@@ -56,7 +56,7 @@ import {
   parseSTL,
 } from '../stlIO';
 import { createExtrudedTextMesh } from '../textEmboss';
-import { export3MF, parse3MF } from '../threemfIO';
+import { export3MF, parse3MF, parseModelXmlBytes } from '../threemfIO';
 import { adaptPrintSettingsForSnapmakerU1 } from '../u1ProfileAdapter';
 import { greedyMeshVoxels, voxelKey } from '../voxelEngine';
 import {
@@ -5443,5 +5443,27 @@ describe('Smart Fill By Angle Cursor Area Selection', () => {
     expect(creviceWithout.has(creviceTipTri)).toBe(false);
     expect(creviceWith.has(creviceTipTri)).toBe(true);
     expect(creviceWith.has(exteriorTri)).toBe(false);
+  });
+
+  it('parseModelXmlBytes streams .model XML across arbitrary tiny chunk boundaries without losing vertices, triangles, or colours', async () => {
+    const sample = createGeometricBadgeSample();
+    const blob = await export3MF(sample, DEFAULT_TOOLHEADS, { centerOnBuildPlate: true });
+    const zip = await JSZip.loadAsync(await blob.arrayBuffer());
+    const objBytes = await zip.file('3D/Objects/object_1.model')!.async('uint8array');
+    const rootBytes = await zip.file('3D/3dmodel.model')!.async('uint8array');
+
+    // Force tiny 128-byte chunks to stress-test tag-boundary splitting
+    const parsedObj = await parseModelXmlBytes(objBytes, '3d/objects/object_1.model', undefined, 128);
+    const parsedRoot = await parseModelXmlBytes(rootBytes, '3d/3dmodel.model', undefined, 128);
+
+    expect(parsedObj.objects.size).toBe(1);
+    const obj = parsedObj.objects.get('1')!;
+    expect(obj.vertices.length).toBeGreaterThan(0);
+    expect(obj.triVerts.length / 3).toBe(sample.faceToolheads.length);
+    expect(obj.triToolheads.length).toBe(sample.faceToolheads.length);
+    expect(new Set(obj.triToolheads).size).toBe(4);
+    expect(parsedObj.materialColors.get('1')?.length).toBe(4);
+    expect(parsedRoot.buildItems.length).toBe(1);
+    expect(parsedRoot.objects.get('2')?.components.length).toBe(1);
   });
 });

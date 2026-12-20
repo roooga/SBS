@@ -1121,6 +1121,250 @@ async function parseModelXmlDocument(
   };
 }
 
+const STREAM_MODEL_XML_THRESHOLD_BYTES = 128 * 1024 * 1024; // 128 MB
+
+/**
+ * Streaming chunked parser for very large 3MF .model entries (> 128 MB uncompressed XML,
+ * including > 512 MB files that exceed V8's maximum JS string length).
+ * Decodes `bytes` in tag-aligned UTF-8 slices so no single JS string ever exceeds ~16 MB.
+ */
+export async function parseModelXmlBytes(
+  bytes: Uint8Array,
+  normalizedPath: string,
+  onScanFraction?: (fraction: number, detail: string) => void,
+  chunkBytes: number = 16 * 1024 * 1024
+): Promise<Parsed3mfModelDoc> {
+  const totalBytes = bytes.byteLength;
+  const decoder = new TextDecoder('utf-8');
+
+  let unitScale = 1.0;
+  const materialColors = new Map<string, string[]>();
+  const objects = new Map<string, Parsed3mfObject>();
+  const buildItems: Parsed3mfComponent[] = [];
+
+  let activeMatGroupId: string | null = null;
+  let inBuild = false;
+  let curObj: {
+    id: string;
+    name?: string;
+    defaultPIndex?: number;
+    vertsBuilder: Float32Builder;
+    triVertsBuilder: Uint32Builder;
+    triThBuilder: Uint8Builder;
+    components: Parsed3mfComponent[];
+    vertCount: number;
+  } | null = null;
+
+  let vTotal = 0;
+  let tTotal = 0;
+  let offset = 0;
+
+  while (offset < totalBytes) {
+    let end = Math.min(totalBytes, offset + chunkBytes);
+    if (end < totalBytes) {
+      // Advance to the next '>' (0x3E) byte so we never split an XML tag across chunks
+      while (end < totalBytes && bytes[end] !== 0x3e) {
+        end++;
+      }
+      if (end < totalBytes) end++; // include '>'
+    }
+
+    const chunk = decoder.decode(bytes.subarray(offset, end));
+    const cLen = chunk.length;
+    let pos = 0;
+
+    while (pos < cLen) {
+      const lt = chunk.indexOf('<', pos);
+      if (lt === -1) break;
+      const gt = chunk.indexOf('>', lt + 1);
+      if (gt === -1) break;
+
+      const c1 = chunk.charCodeAt(lt + 1);
+      // Hot path: <triangle ... /> or <vertex ... />
+      if (c1 === 116 /* 't' */ || c1 === 84 /* 'T' */) {
+        if (
+          curObj &&
+          chunk.charCodeAt(lt + 2) === 114 /* 'r' */ &&
+          chunk.slice(lt + 1, lt + 9).toLowerCase() === 'triangle' &&
+          (chunk.charCodeAt(lt + 9) === 32 || chunk.charCodeAt(lt + 9) === 9)
+        ) {
+          if (curObj.vertCount === 0) {
+            curObj.vertCount = Math.floor(curObj.vertsBuilder.length / 3);
+          }
+          const v1 = readTagIntAttr(chunk, lt, gt, 'v1');
+          const v2 = readTagIntAttr(chunk, lt, gt, 'v2');
+          const v3 = readTagIntAttr(chunk, lt, gt, 'v3');
+          if (
+            v1 >= 0 &&
+            v2 >= 0 &&
+            v3 >= 0 &&
+            v1 < curObj.vertCount &&
+            v2 < curObj.vertCount &&
+            v3 < curObj.vertCount
+          ) {
+            curObj.triVertsBuilder.push3(v1, v2, v3);
+            let th = 255;
+            const paint =
+              readTagAttr(chunk, lt, gt, 'paint_color') ??
+              readTagAttr(chunk, lt, gt, 'slic3rpe:mmu_segmentation');
+            if (paint) {
+              th = decodePaintColorHex(paint);
+            } else {
+              const p1 = readTagIntAttr(chunk, lt, gt, 'p1');
+              if (p1 >= 0) th = p1 % 4;
+            }
+            curObj.triThBuilder.push(th);
+            tTotal++;
+          }
+        }
+      } else if (c1 === 118 /* 'v' */ || c1 === 86 /* 'V' */) {
+        if (
+          curObj &&
+          chunk.charCodeAt(lt + 2) === 101 /* 'e' */ &&
+          chunk.slice(lt + 1, lt + 7).toLowerCase() === 'vertex' &&
+          (chunk.charCodeAt(lt + 7) === 32 || chunk.charCodeAt(lt + 7) === 9)
+        ) {
+          const xStr = readTagAttr(chunk, lt, gt, 'x');
+          const yStr = readTagAttr(chunk, lt, gt, 'y');
+          const zStr = readTagAttr(chunk, lt, gt, 'z');
+          curObj.vertsBuilder.push3(
+            (xStr ? parseFloat(xStr) : 0) * unitScale,
+            (yStr ? parseFloat(yStr) : 0) * unitScale,
+            (zStr ? parseFloat(zStr) : 0) * unitScale
+          );
+          vTotal++;
+        }
+      } else if (c1 === 47 /* '/' closing tag */) {
+        let nameEnd = lt + 2;
+        while (nameEnd < gt && chunk.charCodeAt(nameEnd) > 32) nameEnd++;
+        const closeName = chunk.slice(lt + 2, nameEnd).toLowerCase();
+        if (closeName === 'object' && curObj) {
+          objects.set(curObj.id, {
+            id: curObj.id,
+            name: curObj.name,
+            defaultPIndex: curObj.defaultPIndex,
+            vertices: curObj.vertsBuilder.toArray(),
+            triVerts: curObj.triVertsBuilder.toArray(),
+            triToolheads: curObj.triThBuilder.toArray(),
+            components: curObj.components,
+          });
+          curObj = null;
+        } else if (
+          closeName === 'basematerials' ||
+          closeName === 'm:colorgroup' ||
+          closeName === 'colorgroup'
+        ) {
+          activeMatGroupId = null;
+        } else if (closeName === 'build') {
+          inBuild = false;
+        }
+      } else if (c1 !== 63 /* '?' */ && c1 !== 33 /* '!' */) {
+        let nameEnd = lt + 1;
+        while (nameEnd < gt && chunk.charCodeAt(nameEnd) > 32 && chunk.charCodeAt(nameEnd) !== 47) {
+          nameEnd++;
+        }
+        const tagName = chunk.slice(lt + 1, nameEnd).toLowerCase();
+        const selfClosing = chunk.charCodeAt(gt - 1) === 47;
+
+        if (tagName === 'model') {
+          const unit = readTagAttr(chunk, lt, gt, 'unit')?.toLowerCase().trim();
+          if (unit === 'centimeter') unitScale = 10;
+          else if (unit === 'meter') unitScale = 1000;
+          else if (unit === 'inch') unitScale = 25.4;
+          else if (unit === 'micron') unitScale = 0.001;
+        } else if (
+          tagName === 'basematerials' ||
+          tagName === 'm:colorgroup' ||
+          tagName === 'colorgroup'
+        ) {
+          if (!selfClosing) {
+            activeMatGroupId = readTagAttr(chunk, lt, gt, 'id') ?? '1';
+          }
+        } else if (
+          activeMatGroupId !== null &&
+          (tagName === 'base' || tagName === 'm:color' || tagName === 'color')
+        ) {
+          const rawColor =
+            readTagAttr(chunk, lt, gt, 'displaycolor') ?? readTagAttr(chunk, lt, gt, 'color');
+          if (rawColor && rawColor.startsWith('#')) {
+            let list = materialColors.get(activeMatGroupId);
+            if (!list) {
+              list = [];
+              materialColors.set(activeMatGroupId, list);
+            }
+            list.push(rawColor.slice(0, 7));
+          }
+        } else if (tagName === 'object' && !selfClosing) {
+          const id = readTagAttr(chunk, lt, gt, 'id') ?? '';
+          if (id) {
+            const objName = readTagAttr(chunk, lt, gt, 'name')?.trim() || undefined;
+            const pindexStr = readTagAttr(chunk, lt, gt, 'pindex');
+            const parsedPIndex = pindexStr !== undefined ? parseInt(pindexStr, 10) : undefined;
+            curObj = {
+              id,
+              name: objName,
+              defaultPIndex:
+                parsedPIndex !== undefined && !Number.isNaN(parsedPIndex)
+                  ? parsedPIndex
+                  : undefined,
+              vertsBuilder: new Float32Builder(8192),
+              triVertsBuilder: new Uint32Builder(8192),
+              triThBuilder: new Uint8Builder(4096),
+              components: [],
+              vertCount: 0,
+            };
+          }
+        } else if (tagName === 'component' && curObj) {
+          const objId = readTagAttr(chunk, lt, gt, 'objectid');
+          if (objId) {
+            const compPath =
+              readTagAttr(chunk, lt, gt, 'p:path') ?? readTagAttr(chunk, lt, gt, 'path');
+            const trStr = readTagAttr(chunk, lt, gt, 'transform');
+            curObj.components.push({
+              objectId: objId,
+              path: compPath ? normalizeZipPath(compPath) : undefined,
+              transform: parse3mfTransform(trStr),
+            });
+          }
+        } else if (tagName === 'build' && !selfClosing) {
+          inBuild = true;
+        } else if (tagName === 'item' && inBuild) {
+          const objId = readTagAttr(chunk, lt, gt, 'objectid');
+          if (objId) {
+            const itemPath =
+              readTagAttr(chunk, lt, gt, 'p:path') ?? readTagAttr(chunk, lt, gt, 'path');
+            const trStr = readTagAttr(chunk, lt, gt, 'transform');
+            buildItems.push({
+              objectId: objId,
+              path: itemPath ? normalizeZipPath(itemPath) : undefined,
+              transform: parse3mfTransform(trStr),
+            });
+          }
+        }
+      }
+
+      pos = gt + 1;
+    }
+
+    offset = end;
+    onScanFraction?.(
+      Math.min(0.98, offset / Math.max(1, totalBytes)),
+      tTotal > 0
+        ? `Parsing triangles (${tTotal.toLocaleString()})...`
+        : `Parsing vertices (${vTotal.toLocaleString()})...`
+    );
+    await yieldToEventLoop();
+  }
+
+  return {
+    path: normalizedPath,
+    unitScale,
+    materialColors,
+    objects,
+    buildItems,
+  };
+}
+
 const NON_SOLID_PART_SUBTYPES = new Set([
   'modifier_part',
   'support_blocker',
@@ -1201,14 +1445,17 @@ export async function parse3MF(
     const basePct = 10 + Math.round((mi / Math.max(1, modelEntries.length)) * 45);
     const spanPct = Math.max(5, Math.round(45 / Math.max(1, modelEntries.length)));
     onProgress?.(basePct, `Extracting ${normPath.split('/').pop() ?? normPath}...`);
-    const xml = await fileObj.async('string');
-    modelDocs.set(
-      normPath,
-      await parseModelXmlDocument(xml, normPath, (frac, detail) => {
-        onProgress?.(Math.min(55, basePct + Math.round(frac * spanPct)), detail);
-      })
-    );
-    if (xml.length > 1_000_000) {
+    const bytes = await fileObj.async('uint8array');
+    const doc =
+      bytes.byteLength > STREAM_MODEL_XML_THRESHOLD_BYTES
+        ? await parseModelXmlBytes(bytes, normPath, (frac, detail) => {
+            onProgress?.(Math.min(55, basePct + Math.round(frac * spanPct)), detail);
+          })
+        : await parseModelXmlDocument(new TextDecoder('utf-8').decode(bytes), normPath, (frac, detail) => {
+            onProgress?.(Math.min(55, basePct + Math.round(frac * spanPct)), detail);
+          });
+    modelDocs.set(normPath, doc);
+    if (bytes.byteLength > 1_000_000) {
       await yieldToEventLoop();
     }
   }
@@ -1250,7 +1497,8 @@ export async function parse3MF(
   const rootZipFile = zipByNormPath.get(rootModelPath);
   if (rootZipFile) {
     try {
-      const rootHead = (await rootZipFile.async('string')).slice(0, 8192);
+      const rootBytes = await rootZipFile.async('uint8array');
+      const rootHead = new TextDecoder('utf-8').decode(rootBytes.subarray(0, 8192));
       const appMatch = /<metadata\s+name=["']Application["'][^>]*>([^<]+)<\/metadata>/i.exec(rootHead);
       if (appMatch) sourceApplication = appMatch[1].trim();
     } catch {
