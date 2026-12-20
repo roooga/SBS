@@ -4,6 +4,185 @@ import { centerAndDropToPlate } from './meshUtils';
 import { greedyMeshVoxels, voxelKey } from './voxelEngine';
 
 /**
+ * Default / Example Model: Elegant 4-Color 3D "SBS" Beveled Logo Plaque.
+ * Uses smooth beveled ExtrudeGeometry for a dark slate pedestal, crisp white inner frame,
+ * and bold sculpted 3D "S B S" typography across all 4 Snapmaker U1 toolheads (T0-T3).
+ */
+export function createSbsLogoSample(): EditableMeshData {
+  const positions: number[] = [];
+  const toolheads: number[] = [];
+
+  const pushGeometry = (
+    geo: THREE.BufferGeometry,
+    th: ToolheadId,
+    tx = 0,
+    ty = 0,
+    tz = 0
+  ) => {
+    if (tx !== 0 || ty !== 0 || tz !== 0) geo.translate(tx, ty, tz);
+    const nonIdx = geo.index ? geo.toNonIndexed() : geo;
+    const arr = nonIdx.getAttribute('position').array as Float32Array;
+    for (let i = 0; i < arr.length; i += 9) {
+      positions.push(
+        arr[i], arr[i + 1], arr[i + 2],
+        arr[i + 3], arr[i + 4], arr[i + 5],
+        arr[i + 6], arr[i + 7], arr[i + 8]
+      );
+      toolheads.push(th);
+    }
+    if (nonIdx !== geo) nonIdx.dispose();
+    geo.dispose();
+  };
+
+  const makeRoundedRectShape = (w: number, h: number, r: number): THREE.Shape => {
+    const hw = w / 2;
+    const hh = h / 2;
+    const cr = Math.min(r, hw, hh);
+    const s = new THREE.Shape();
+    s.moveTo(-hw + cr, -hh);
+    s.lineTo(hw - cr, -hh);
+    s.quadraticCurveTo(hw, -hh, hw, -hh + cr);
+    s.lineTo(hw, hh - cr);
+    s.quadraticCurveTo(hw, hh, hw - cr, hh);
+    s.lineTo(-hw + cr, hh);
+    s.quadraticCurveTo(-hw, hh, -hw, hh - cr);
+    s.lineTo(-hw, -hh + cr);
+    s.quadraticCurveTo(-hw, -hh, -hw + cr, -hh);
+    return s;
+  };
+
+  // Sculpted bold geometric "S" (height 34 mm, width ~25 mm, centered around x=0, y=0)
+  const makeLetterSShape = (): THREE.Shape => {
+    const s = new THREE.Shape();
+    // Outer contour starting at bottom-left tip, going counter-clockwise
+    s.moveTo(-11.5, -13.5);
+    s.bezierCurveTo(-7.5, -17.8, 1.5, -18.2, 7.5, -16.2);
+    s.bezierCurveTo(12.8, -14.4, 14.2, -9.8, 13.8, -5.2);
+    s.bezierCurveTo(13.4, -0.4, 9.5, 2.2, 2.8, 3.6);
+    s.lineTo(-2.4, 4.7);
+    s.bezierCurveTo(-5.8, 5.4, -6.8, 6.7, -6.6, 8.6);
+    s.bezierCurveTo(-6.4, 10.6, -4.0, 11.7, 0.2, 11.7);
+    s.bezierCurveTo(4.0, 11.7, 7.2, 10.6, 9.6, 8.6);
+    s.lineTo(12.8, 13.6);
+    s.bezierCurveTo(9.2, 16.6, 4.4, 17.8, -0.6, 17.8);
+    s.bezierCurveTo(-8.8, 17.8, -13.6, 13.8, -13.6, 7.8);
+    s.bezierCurveTo(-13.6, 2.4, -9.6, -0.6, -2.8, -2.0);
+    s.lineTo(2.4, -3.1);
+    s.bezierCurveTo(6.0, -3.9, 7.2, -5.2, 7.0, -7.4);
+    s.bezierCurveTo(6.8, -9.8, 4.0, -11.3, -0.4, -11.3);
+    s.bezierCurveTo(-4.6, -11.3, -8.0, -10.0, -10.6, -7.6);
+    s.lineTo(-13.4, -12.0);
+    s.closePath();
+    return s;
+  };
+
+  // Sculpted bold architectural "B" (height 34 mm, width ~26 mm, centered around x=0, y=0)
+  const makeLetterBShape = (): THREE.Shape => {
+    const s = new THREE.Shape();
+    s.moveTo(-12.5, -17.0);
+    s.lineTo(2.5, -17.0);
+    s.bezierCurveTo(10.5, -17.0, 14.2, -13.2, 14.2, -7.4);
+    s.bezierCurveTo(14.2, -3.0, 11.6, -0.2, 7.4, 0.8);
+    s.bezierCurveTo(11.0, 1.9, 13.0, 4.8, 13.0, 8.6);
+    s.bezierCurveTo(13.0, 13.8, 9.2, 17.0, 1.8, 17.0);
+    s.lineTo(-12.5, 17.0);
+    s.closePath();
+
+    // Upper inner counter (clockwise hole)
+    const upperHole = new THREE.Path();
+    upperHole.moveTo(-5.8, 11.2);
+    upperHole.lineTo(1.2, 11.2);
+    upperHole.bezierCurveTo(4.8, 11.2, 6.4, 9.7, 6.4, 7.4);
+    upperHole.bezierCurveTo(6.4, 5.1, 4.8, 3.6, 1.2, 3.6);
+    upperHole.lineTo(-5.8, 3.6);
+    upperHole.closePath();
+    s.holes.push(upperHole);
+
+    // Lower inner counter (clockwise hole)
+    const lowerHole = new THREE.Path();
+    lowerHole.moveTo(-5.8, -2.4);
+    lowerHole.lineTo(1.8, -2.4);
+    lowerHole.bezierCurveTo(5.8, -2.4, 7.4, -4.1, 7.4, -6.8);
+    lowerHole.bezierCurveTo(7.4, -9.5, 5.8, -11.2, 1.8, -11.2);
+    lowerHole.lineTo(-5.8, -11.2);
+    lowerHole.closePath();
+    s.holes.push(lowerHole);
+
+    return s;
+  };
+
+  // 1. Sleek chamfered pedestal base (T3 Carbon Slate)
+  const baseShape = makeRoundedRectShape(148, 62, 14);
+  const baseGeo = new THREE.ExtrudeGeometry(baseShape, {
+    depth: 5.5,
+    bevelEnabled: true,
+    bevelThickness: 1.2,
+    bevelSize: 1.4,
+    bevelSegments: 2,
+    curveSegments: 20,
+  });
+  pushGeometry(baseGeo, 3, 0, 0, 1.2);
+
+  // 2. Stepped architectural inner deck (T0 Arctic White)
+  const deckShape = makeRoundedRectShape(136, 50, 10);
+  const deckGeo = new THREE.ExtrudeGeometry(deckShape, {
+    depth: 2.2,
+    bevelEnabled: true,
+    bevelThickness: 0.7,
+    bevelSize: 0.8,
+    bevelSegments: 2,
+    curveSegments: 18,
+  });
+  pushGeometry(deckGeo, 0, 0, 0, 7.6);
+
+  // 3. Dark inner recessed stage behind the letters (T3 Carbon Slate)
+  const stageShape = makeRoundedRectShape(128, 43, 8);
+  const stageGeo = new THREE.ExtrudeGeometry(stageShape, {
+    depth: 1.0,
+    bevelEnabled: true,
+    bevelThickness: 0.4,
+    bevelSize: 0.5,
+    bevelSegments: 1,
+    curveSegments: 16,
+  });
+  pushGeometry(stageGeo, 3, 0, 0, 10.0);
+
+  // 4. Sculpted beveled 3D "S" (T1 Cyan), "B" (T0 White), "S" (T2 Orange)
+  const letterOpts: THREE.ExtrudeGeometryOptions = {
+    depth: 10.5,
+    bevelEnabled: true,
+    bevelThickness: 1.4,
+    bevelSize: 0.9,
+    bevelSegments: 3,
+    curveSegments: 24,
+  };
+  const letterZ = 11.2;
+
+  pushGeometry(new THREE.ExtrudeGeometry(makeLetterSShape(), letterOpts), 1, -36, 0, letterZ);
+  pushGeometry(new THREE.ExtrudeGeometry(makeLetterBShape(), letterOpts), 0, 0, 0, letterZ);
+  pushGeometry(new THREE.ExtrudeGeometry(makeLetterSShape(), letterOpts), 2, 36, 0, letterZ);
+
+  // 5. Sleek beveled side accent pips (T1 left, T2 right)
+  const pipShape = makeRoundedRectShape(4.5, 22, 2.2);
+  const pipOpts: THREE.ExtrudeGeometryOptions = {
+    depth: 4.5,
+    bevelEnabled: true,
+    bevelThickness: 0.7,
+    bevelSize: 0.5,
+    bevelSegments: 2,
+    curveSegments: 12,
+  };
+  pushGeometry(new THREE.ExtrudeGeometry(pipShape, pipOpts), 1, -56, 0, 11.0);
+  pushGeometry(new THREE.ExtrudeGeometry(pipShape, pipOpts), 2, 56, 0, 11.0);
+
+  return centerAndDropToPlate({
+    name: 'SBS 3D Logo Emblem',
+    positions: new Float32Array(positions),
+    faceToolheads: new Uint8Array(toolheads),
+  });
+}
+
+/**
  * Sample 1: 4-Color Articulated-Style Geometric Badge (pure crisp triangle mesh).
  * Features raised multi-tier facets, chamfered rings, and interlocking hinge-like tabs
  * ready to test Smart Fill, Brush Painting, Overhang check, and 3MF export.

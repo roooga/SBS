@@ -132,7 +132,7 @@ import {
   loadAiAssistSession,
   saveAiAssistSession,
 } from './core/aiAssistSessionDb';
-import { createGeometricBadgeSample } from './core/sampleModels';
+import { createSbsLogoSample } from './core/sampleModels';
 import { parseSTL } from './core/stlIO';
 import { parse3MF, Parsed3MFPlate } from './core/threemfIO';
 import { Imported3MFPrintSettings } from './core/u1ProfileAdapter';
@@ -467,7 +467,7 @@ export function App() {
   // Model-owned per-triangle slot & manual mark arrays live on mutable refs OUTSIDE React state
   const initialSampleRef = useRef<EditableMeshData | null>(null);
   if (!initialSampleRef.current) {
-    const s = createGeometricBadgeSample();
+    const s = createSbsLogoSample();
     initialSampleRef.current = {
       ...s,
       originalToolheads: new Uint8Array(s.faceToolheads),
@@ -600,15 +600,15 @@ export function App() {
   const [brushAngleFalloff, setBrushAngleFalloff] = useState(65);
   const [precisionEditMode, setPrecisionEditMode] = useState<'color' | 'erase'>('color');
   const [precisionBrushRadius, setPrecisionBrushRadius] = useState(0);
-  const [fillMode, setFillMode] = useState<SmartFillMode>('part');
+  const [fillMode, setFillMode] = useState<SmartFillMode>('angle');
   const [fillAngleThreshold, setFillAngleThreshold] = useState(35);
   const [fillMatchColor, setFillMatchColor] = useState(false);
-  const [fillEnclosedHoles, setFillEnclosedHoles] = useState(false);
+  const [fillEnclosedHoles, setFillEnclosedHoles] = useState(true);
 
   // Range Paint Bands (preserved independently per X / Y / Z axis)
   const [rangeAxis, setRangeAxis] = useState<RangeAxis>('z');
   const [rangeBandsByAxis, setRangeBandsByAxis] = useState<Record<RangeAxis, RangeBand[]>>(() => {
-    const initMesh = initialSampleRef.current ?? createGeometricBadgeSample();
+    const initMesh = initialSampleRef.current ?? createSbsLogoSample();
     const initStats = computeMeshStats(initMesh);
     return createRangeBandsByAxis(initStats.boundsMin, initStats.boundsMax);
   });
@@ -1798,7 +1798,7 @@ export function App() {
 
   // Load built-in example model cleanly with full reset
   const handleLoadExampleModel = () => {
-    const sample = createGeometricBadgeSample();
+    const sample = createSbsLogoSample();
     const triCount = Math.floor(sample.positions.length / 9);
     resetAll(triCount);
     setImportedPlates([]);
@@ -4110,7 +4110,7 @@ export function App() {
         <div className="brand-block">
           <div className="brand-logo">U1</div>
           <div>
-            <div className="brand-title">Snapmaker Buddy Shader (SBS) v 1.0.0</div>
+            <div className="brand-title">Snapmaker Buddy Shader (SBS) v 1.0.1</div>
             <div className="brand-sub">
               270×270×270 mm • 4-Toolhead Multi-Material Editor
             </div>
