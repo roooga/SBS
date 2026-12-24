@@ -5466,4 +5466,90 @@ describe('Smart Fill By Angle Cursor Area Selection', () => {
     expect(parsedRoot.buildItems.length).toBe(1);
     expect(parsedRoot.objects.get('2')?.components.length).toBe(1);
   });
+
+  it('mode-first 3x3 sampler picks dominant White/Black border colour instead of single anti-aliased #D5C5AE midtone pixel', () => {
+    const face = {
+      name: 'aa-border-face',
+      positions: new Float32Array([-4, 0, -4, 4, 0, -4, 0, 0, 4]),
+      faceToolheads: new Uint8Array([0]),
+    };
+    const cam = computeAiAssistViewCamera(face, 'Front');
+    const vp = new THREE.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+    const el = vp.elements;
+    const sz = 64;
+    const cx = 0, cy = 0, cz = (-4 - 4 + 4) / 3;
+    const cw = el[3] * cx + el[7] * cy + el[11] * cz + el[15];
+    const px = Math.floor(((el[0] * cx + el[4] * cy + el[8] * cz + el[12]) / cw * 0.5 + 0.5) * sz);
+    const py = Math.floor((0.5 - 0.5 * ((el[1] * cx + el[5] * cy + el[9] * cz + el[13]) / cw)) * sz);
+
+    const idBuffer = new Uint32Array(sz * sz).fill(1);
+    const depthBuffer = new Float32Array(sz * sz).fill(0.5);
+    const rgba = new Uint8ClampedArray(sz * sz * 4);
+    for (let i = 0; i < sz * sz; i++) {
+      rgba[i * 4] = 240; rgba[i * 4 + 1] = 240; rgba[i * 4 + 2] = 240; rgba[i * 4 + 3] = 255;
+    }
+    // Background corners
+    for (let y = 0; y < sz; y++) {
+      for (let x = 0; x < sz; x++) {
+        if ((x < 8 || x >= sz - 8) && (y < 8 || y >= sz - 8)) {
+          idBuffer[y * sz + x] = 0;
+          const o = (y * sz + x) * 4;
+          rgba[o] = 128; rgba[o + 1] = 128; rgba[o + 2] = 128;
+        }
+      }
+    }
+    // Build a 3x3 window around (px, py): 4 pure White (240,240,240), 4 pure Black (15,15,15),
+    // and 1 anti-aliased #D5C5AE (213,197,174) right at the center (px, py)
+    const blackOffsets = [[-1, -1], [0, -1], [1, -1], [-1, 0]];
+    for (const [dx, dy] of blackOffsets) {
+      const o = ((py + dy) * sz + (px + dx)) * 4;
+      rgba[o] = 15; rgba[o + 1] = 15; rgba[o + 2] = 15;
+    }
+    const cOff = (py * sz + px) * 4;
+    rgba[cOff] = 213; rgba[cOff + 1] = 197; rgba[cOff + 2] = 174; // #D5C5AE AA pixel
+
+    const proj = backProjectAndFillMeshColors(face, [{
+      viewName: 'Front',
+      idBuffer,
+      depthBuffer,
+      cameraMatrix: new Float32Array(vp.elements),
+      cameraWorldMatrix: new Float32Array(cam.matrixWorld.elements),
+      projectionMatrix: new Float32Array(cam.projectionMatrix.elements),
+      rgba,
+      width: sz,
+      height: sz,
+    }]);
+    expect(proj.rawAssigned[0]).toBe(1);
+    const r = proj.rawColors[0], g = proj.rawColors[1], b = proj.rawColors[2];
+    const isPureWhite = r === 240 && g === 240 && b === 240;
+    const isPureBlack = r === 15 && g === 15 && b === 15;
+    expect(isPureWhite || isPureBlack).toBe(true);
+
+    // Also test a vertical 1-px AA column: 3 Brown (75,36,14) + 3 Beige #D5C5AE (213,197,174) + 3 White (240,240,240)
+    const rgbaVert = new Uint8ClampedArray(rgba);
+    for (let dy = -1; dy <= 1; dy++) {
+      const oL = ((py + dy) * sz + (px - 1)) * 4;
+      rgbaVert[oL] = 75; rgbaVert[oL + 1] = 36; rgbaVert[oL + 2] = 14; // Brown left column
+      const oC = ((py + dy) * sz + px) * 4;
+      rgbaVert[oC] = 213; rgbaVert[oC + 1] = 197; rgbaVert[oC + 2] = 174; // Beige AA center column
+      const oR = ((py + dy) * sz + (px + 1)) * 4;
+      rgbaVert[oR] = 240; rgbaVert[oR + 1] = 240; rgbaVert[oR + 2] = 240; // White right column
+    }
+    const projVert = backProjectAndFillMeshColors(face, [{
+      viewName: 'Front',
+      idBuffer,
+      depthBuffer,
+      cameraMatrix: new Float32Array(vp.elements),
+      cameraWorldMatrix: new Float32Array(cam.matrixWorld.elements),
+      projectionMatrix: new Float32Array(cam.projectionMatrix.elements),
+      rgba: rgbaVert,
+      width: sz,
+      height: sz,
+    }]);
+    expect(projVert.rawAssigned[0]).toBe(1);
+    // Must snap to closer endpoint White (240,240,240), NOT the 3-px Beige AA column (213,197,174)
+    expect(projVert.rawColors[0]).toBe(240);
+    expect(projVert.rawColors[1]).toBe(240);
+    expect(projVert.rawColors[2]).toBe(240);
+  });
 });

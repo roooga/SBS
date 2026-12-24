@@ -1647,6 +1647,7 @@ const winIsCenter = new Uint8Array(9);
 const winLabL = new Float64Array(9);
 const winLabA = new Float64Array(9);
 const winLabB = new Float64Array(9);
+const winAgree = new Uint8Array(9);
 
 function sampleOklab3x3MedianRgb(
   rgba: Uint8ClampedArray,
@@ -1695,10 +1696,36 @@ function sampleOklab3x3MedianRgb(
     winLabB[i] = b;
   }
 
+  // Count how many pixels in the 3x3 window agree with each pixel (within SAMPLE_AGREEMENT_TOLERANCE)
+  // so 1-2 anti-aliased midtone/bridge pixels (e.g. #D5C5AE or brown between White and Black)
+  // can never outscore the dominant solid colour mode(s) in the window.
+  let maxAgree = 1;
+  for (let i = 0; i < count; i++) {
+    const ri = winR[i];
+    const gi = winG[i];
+    const bi = winB[i];
+    let ag = 0;
+    for (let j = 0; j < count; j++) {
+      if (
+        Math.max(
+          Math.abs(winR[j] - ri),
+          Math.abs(winG[j] - gi),
+          Math.abs(winB[j] - bi)
+        ) <= SAMPLE_AGREEMENT_TOLERANCE
+      ) {
+        ag++;
+      }
+    }
+    winAgree[i] = ag;
+    if (ag > maxAgree) maxAgree = ag;
+  }
+
   let bestIdx = 0;
   let bestDistSum = Infinity;
-  let bestIsCenter = 0;
+  let bestIsCenter = -1;
   for (let i = 0; i < count; i++) {
+    // Restrict selection to the dominant agreeing mode(s) when multiple pixels agree
+    if (maxAgree >= 2 && winAgree[i] < maxAgree) continue;
     let distSum = 0;
     const li = winLabL[i];
     const ai = winLabA[i];
@@ -1708,32 +1735,72 @@ function sampleOklab3x3MedianRgb(
       distSum += Math.hypot(li - winLabL[j], ai - winLabA[j], bi - winLabB[j]);
     }
     const isCtr = winIsCenter[i];
-    if (distSum < bestDistSum - 1e-12 || (Math.abs(distSum - bestDistSum) <= 1e-12 && isCtr > bestIsCenter)) {
+    if (
+      isCtr > bestIsCenter ||
+      (isCtr === bestIsCenter && distSum < bestDistSum - 1e-12)
+    ) {
       bestDistSum = distSum;
       bestIdx = i;
       bestIsCenter = isCtr;
     }
   }
 
-  const medR = winR[bestIdx];
-  const medG = winG[bestIdx];
-  const medB = winB[bestIdx];
-  if (allowReject) {
-    let agreed = 0;
-    for (let i = 0; i < count; i++) {
-      if (
-        Math.max(
-          Math.abs(winR[i] - medR),
-          Math.abs(winG[i] - medG),
-          Math.abs(winB[i] - medB)
-        ) <= SAMPLE_AGREEMENT_TOLERANCE
-      ) {
-        agreed++;
+  let medR = winR[bestIdx];
+  let medG = winG[bestIdx];
+  let medB = winB[bestIdx];
+
+  // If the winning pixel is a thin 1-pixel vertical/horizontal anti-aliased transition column
+  // (e.g. 3 Brown + 3 Beige + 3 White where Beige ties at maxAgree <= 4 and sits strictly on
+  // the RGB segment between two other agreeing groups A and B in the 3x3 window), snap it to
+  // the closer endpoint (A or B) instead of emitting a false 3rd bridge colour along the seam.
+  if (maxAgree <= 4 && count >= 6) {
+    let bestEndpointIdx = -1;
+    let bestEndpointDist = Infinity;
+    for (let a = 0; a < count; a++) {
+      if (winAgree[a] < 2) continue;
+      const ra = winR[a], ga = winG[a], ba = winB[a];
+      if (Math.max(Math.abs(ra - medR), Math.abs(ga - medG), Math.abs(ba - medB)) <= SAMPLE_AGREEMENT_TOLERANCE) {
+        continue;
+      }
+      for (let b = a + 1; b < count; b++) {
+        if (winAgree[b] < 2) continue;
+        const rb = winR[b], gb = winG[b], bb = winB[b];
+        if (Math.max(Math.abs(rb - medR), Math.abs(gb - medG), Math.abs(bb - medB)) <= SAMPLE_AGREEMENT_TOLERANCE) {
+          continue;
+        }
+        const dx = rb - ra, dy = gb - ga, dz = bb - ba;
+        const lenSq = dx * dx + dy * dy + dz * dz;
+        if (lenSq < 1600) continue; // endpoints must be >= 40 RGB units apart
+        const t = ((medR - ra) * dx + (medG - ga) * dy + (medB - ba) * dz) / lenSq;
+        if (t < 0.08 || t > 0.92) continue;
+        const perp = Math.hypot(
+          medR - (ra + t * dx),
+          medG - (ga + t * dy),
+          medB - (ba + t * dz)
+        );
+        const segLen = Math.sqrt(lenSq);
+        if (perp <= 26 && perp <= 0.15 * segLen) {
+          const dA = Math.hypot(medR - ra, medG - ga, medB - ba);
+          const dB = Math.hypot(medR - rb, medG - gb, medB - bb);
+          const pick = dA <= dB ? a : b;
+          const pickD = Math.min(dA, dB);
+          if (pickD < bestEndpointDist) {
+            bestEndpointDist = pickD;
+            bestEndpointIdx = pick;
+          }
+        }
       }
     }
-    if (agreed / count < SAMPLE_AGREEMENT_MIN_FRACTION) {
-      return null;
+    if (bestEndpointIdx !== -1) {
+      bestIdx = bestEndpointIdx;
+      medR = winR[bestIdx];
+      medG = winG[bestIdx];
+      medB = winB[bestIdx];
     }
+  }
+
+  if (allowReject && winAgree[bestIdx] / count < SAMPLE_AGREEMENT_MIN_FRACTION) {
+    return null;
   }
 
   return { r: medR, g: medG, b: medB, count };
